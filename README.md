@@ -6,7 +6,7 @@
 
 ### 电脑（macOS）
 
-需要 Pi 和支持 `req -addext` 的 `openssl`。以下两种安装方式任选其一：
+需要 **Pi 1.7.0 或更新的正式版**，以及支持 `req -addext` 的 `openssl`。以下两种安装方式任选其一：
 
 **从 GitHub 安装**（需要 Git）：在本仓库页面点击 **Code → HTTPS**，复制仓库地址。在 Mac 终端执行以下命令，将示例 URL 换成复制的地址：
 

@@ -1,0 +1,121 @@
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync, randomBytes, timingSafeEqual, X509Certificate } from "node:crypto";
+import { createServer } from "node:https";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { isIPv4, Socket } from "node:net";
+import { networkInterfaces } from "node:os";
+
+export type Interface = { name: string; address: string; netmask: string };
+export function interfaces(): Interface[] {
+  return Object.entries(networkInterfaces()).flatMap(([name, entries]) =>
+    (entries ?? []).filter(e => e.family === "IPv4" && !e.internal && e.netmask !== "255.255.255.255" &&
+      !/^(lo\d*$|utun|tun|tap|wg|docker|veth|tailscale)/i.test(name) &&
+      /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(e.address))
+      .map(({ address, netmask }) => ({ name, address, netmask })));
+}
+
+export function sameSubnet(ip: string, nic: Interface) {
+  const number = (s: string) => s.split(".").reduce((n, octet) => (n << 8) | Number(octet), 0);
+  return isIPv4(ip) && ((number(ip) ^ number(nic.address)) & number(nic.netmask)) === 0;
+}
+
+export class RequestError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+
+export type Line = { id: string; role: string; text: string };
+export type Snapshot = { id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null };
+
+type Actions = {
+  revision(): string;
+  snapshot(before: string | null): Snapshot;
+  message(text: string): void;
+  abort(): void;
+};
+
+function reply(res: ServerResponse, status: number, data?: unknown) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(data === undefined ? undefined : JSON.stringify(data));
+}
+
+async function messageBody(req: IncomingMessage): Promise<{ id: string; text: string }> {
+  if (req.headers["content-type"]?.split(";")[0].trim() !== "application/json") throw new RequestError(415, "需要 JSON");
+  const chunks: Buffer[] = [];
+  let size = 0;
+  // Do not destroy the socket before the client can read the 413 response.
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > 65536) { req.resume(); throw new RequestError(413, "消息太长"); }
+    chunks.push(chunk);
+  }
+  let body: unknown;
+  try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
+  catch { throw new RequestError(400, "JSON 无效"); }
+  if (!body || typeof body !== "object" || !("id" in body) || typeof body.id !== "string" ||
+      !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(body.id) || !("text" in body) ||
+      typeof body.text !== "string" || !body.text.trim()) throw new RequestError(400, "需要消息编号和非空文本");
+  if (Buffer.byteLength(body.text) > 32768) throw new RequestError(413, "消息超过 32 KiB");
+  return { id: body.id.toLowerCase(), text: body.text };
+}
+
+export async function startBridge(nic: Interface, actions: Actions) {
+  const token = randomBytes(24).toString("base64url");
+  const auth = Buffer.from(`Bearer ${token}`);
+  const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" });
+  // The key goes through stdin, never a command argument or a temporary file.
+  const cert = execFileSync("openssl", ["req", "-new", "-x509", "-key", "/dev/stdin", "-sha256", "-days", "30",
+    "-subj", "/CN=Pi LAN", "-addext", `subjectAltName=IP:${nic.address}`, "-addext", "extendedKeyUsage=serverAuth",
+    "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "keyUsage=critical,digitalSignature"], { input: key, stdio: ["pipe", "pipe", "pipe"], timeout: 5000 });
+  const pin = createHash("sha256").update(new X509Certificate(cert).raw).digest("base64url");
+  const sockets = new Set<Socket>();
+  const accepted = new Set<string>();
+  let closed = false;
+
+  const server = createServer({ key, cert, minVersion: "TLSv1.2", handshakeTimeout: 6000,
+    requestTimeout: 10000, headersTimeout: 8000, maxHeaderSize: 4096 }, async (req, res) => {
+    try {
+      const offered = Buffer.from(req.headers.authorization ?? "");
+      if (closed || offered.length !== auth.length || !timingSafeEqual(auth, offered)) return reply(res, 401, { error: "配对无效" });
+      if (req.headers.origin) return reply(res, 403, { error: "不接受浏览器请求" });
+      const url = new URL(req.url ?? "/", "https://local.invalid");
+      if (req.method === "GET" && url.pathname === "/v1/session") {
+        const before = url.searchParams.get("before");
+        const tag = '"' + createHash("sha256").update(JSON.stringify([before, actions.revision()])).digest("base64url") + '"';
+        res.setHeader("ETag", tag);
+        if (req.headers["if-none-match"] === tag) return reply(res, 304);
+        return reply(res, 200, actions.snapshot(before));
+      }
+      if (req.method === "POST" && url.pathname === "/v1/message") {
+        const body = await messageBody(req);
+        if (closed) return reply(res, 410);
+        if (!accepted.has(body.id)) {
+          actions.message(body.text);
+          accepted.add(body.id);
+          if (accepted.size > 256) accepted.delete(accepted.values().next().value!);
+        }
+        return reply(res, 202);
+      }
+      if (req.method === "POST" && url.pathname === "/v1/abort") { actions.abort(); return reply(res, 202); }
+      return reply(res, 404, { error: "没有这个操作" });
+    } catch (e) {
+      if (!res.destroyed) reply(res, e instanceof RequestError ? e.status : 500, { error: e instanceof RequestError ? e.message : "会话操作失败" });
+    }
+  });
+  server.maxConnections = 24;
+  server.setTimeout(12000, socket => socket.destroy());
+  server.on("connection", socket => {
+    if (!(socket instanceof Socket) || closed || !sameSubnet(socket.remoteAddress ?? "", nic)) { socket.destroy(); return; }
+    sockets.add(socket); socket.once("close", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, nic.address, () => { server.off("error", reject); resolve(); });
+  });
+  const bound = server.address();
+  if (!bound || typeof bound === "string") { server.close(); throw new Error("没有可用端口"); }
+  return {
+    link: `pilan://${nic.address}:${bound.port}/#${pin}.${token}`,
+    close() { closed = true; server.close(); for (const socket of sockets) socket.destroy(); accepted.clear(); },
+  };
+}
