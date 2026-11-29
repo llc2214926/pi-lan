@@ -4,5 +4,9 @@ DerivedData/
 xcuserdata/
 *.xcuserstate
 .DS_Store
+/.pi
+/dist
+/docs
+node_modules
 /.compile
 /buildServer.json
