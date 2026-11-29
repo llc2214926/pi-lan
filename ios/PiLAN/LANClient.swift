@@ -93,7 +93,7 @@ final class LANClient {
         let config = URLSessionConfiguration.ephemeral
         config.allowsCellularAccess = false
         config.urlCache = nil; config.urlCredentialStorage = nil; config.httpShouldSetCookies = false
-        config.timeoutIntervalForRequest = 7; config.timeoutIntervalForResource = 12
+        config.timeoutIntervalForRequest = 4; config.timeoutIntervalForResource = 7
         session = URLSession(configuration: config, delegate: PinnedServer(pair), delegateQueue: nil)
     }
     func close() { session.invalidateAndCancel() }

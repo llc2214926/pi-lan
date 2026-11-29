@@ -45,9 +45,14 @@ struct MainView: View {
             openPair(url.absoluteString) // An external link only fills the form; connecting requires a tap.
         }
         .onChange(of: store.visibleIDs) { _, ids in store.markRead(ids) }
+        .onChange(of: phase) { _, next in
+            if next == .background { store.suspend() }
+        }
         .task(id: phase == .active ? store.liveSessions.map { ObjectIdentifier($0.client) } : []) {
             guard phase == .active else { return }
+            let autoRecover = store.offlineSessions.filter { !$0.manualDisconnect && !$0.submitting }.map(\.id)
             await withTaskGroup(of: Void.self) { group in
+                for id in autoRecover { group.addTask { await store.reconnect(id, quiet: true) } }
                 for item in store.liveSessions { group.addTask { await store.poll(item) } }
             }
         }

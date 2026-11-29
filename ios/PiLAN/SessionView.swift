@@ -31,7 +31,9 @@ struct SessionView: View {
                 Text(history != nil ? "历史消息" : status).accessibilityIdentifier("status")
                 Rectangle().fill(theme.border).frame(height: 1)
                 if !item.online {
-                    Chip("↻ 重连", theme.green) { Task { await store.reconnect(item.id) } }.disabled(item.submitting)
+                    Chip(item.submitting ? "重连中…" : "↻ 重连", theme.green) {
+                        Task { await store.reconnect(item.id) }
+                    }.disabled(item.submitting)
                 } else if item.busy { Text("可插话或停止") }
                 else { Text("ETag 1s").foregroundStyle(theme.dim) }
                 if history != nil { Chip("返回最新", theme.accent) { history = nil; notice = "" } }
@@ -45,7 +47,7 @@ struct SessionView: View {
             .sheet(isPresented: $showBroadcast) { BroadcastForm(store: store) { notice = $0; showBroadcast = false } }
     }
     private var status: String {
-        if !item.online { return "未连接" }
+        if !item.online { return item.submitting ? "⠋ 正在恢复连接" : "未连接" }
         if item.failed { return "Pi 出错" }
         return item.busy ? "⠋ Pi 正在运行" : "Pi 空闲"
     }

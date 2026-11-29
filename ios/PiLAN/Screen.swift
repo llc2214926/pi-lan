@@ -42,6 +42,7 @@ struct PairedSession: Identifiable {
     var etag: String?
     var alias = ""
     var unread = false
+    var manualDisconnect = false
     var disconnectReason: String?
     var draft = ""
     var pending: (text: String, id: UUID)?
@@ -103,7 +104,7 @@ final class SessionStore: ObservableObject {
         if let index = sessions.firstIndex(where: { $0.client.pair == client.pair || (!$0.online && $0.snapshot.id == value.id && $0.client.pair.base.host == client.pair.base.host) }) {
             sessions[index].client.close()
             sessions[index].client = client; sessions[index].snapshot = value; sessions[index].etag = tag
-            sessions[index].disconnectReason = nil; sessions[index].notice = ""; sessions[index].submitting = false
+            sessions[index].manualDisconnect = false; sessions[index].disconnectReason = nil; sessions[index].notice = ""; sessions[index].submitting = false
             if !alias.isEmpty { sessions[index].alias = alias }
             select(sessions[index].id); syncSplitPanes()
             return sessions[index]
@@ -114,26 +115,44 @@ final class SessionStore: ObservableObject {
         return item
     }
 
-    func reconnect(_ id: UUID) async {
+    func reconnect(_ id: UUID, quiet: Bool = false) async {
         guard let index = sessions.firstIndex(where: { $0.id == id && !$0.online && !$0.submitting }) else { return }
         let old = sessions[index].client, client = LANClient(old.pair)
         sessions[index].submitting = true
+        if !quiet { sessions[index].manualDisconnect = false }
         do {
-            let (value, tag) = try await client.snapshot()
-            guard let value else { throw LANFailure("未收到会话。") }
-            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === old }) else { return }
-            guard value.id == sessions[currentIndex].snapshot.id else { throw LANFailure("原会话已更换，请重新扫码。") }
-            sessions[currentIndex].snapshot = value; sessions[currentIndex].etag = tag; sessions[currentIndex].client = client
-            sessions[currentIndex].disconnectReason = nil; sessions[currentIndex].submitting = false; sessions[currentIndex].notice = "已重新连接。"
+            let (value, tag) = try await client.snapshot(tag: sessions[index].etag)
+            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === old }) else { client.close(); return }
+            if let value {
+                let previous = sessions[currentIndex].snapshot
+                guard value.id == previous.id else { throw LANFailure("原会话已更换，请重新扫码。") }
+                if !visibleIDs.contains(id) && (previous.messages.last?.id != value.messages.last?.id || previous.live != value.live) {
+                    sessions[currentIndex].unread = true
+                }
+                sessions[currentIndex].snapshot = value
+            }
+            sessions[currentIndex].etag = tag ?? sessions[currentIndex].etag; sessions[currentIndex].client = client
+            sessions[currentIndex].manualDisconnect = false; sessions[currentIndex].disconnectReason = nil; sessions[currentIndex].submitting = false
+            if !quiet { sessions[currentIndex].notice = "已重新连接。" }
             syncSplitPanes()
         } catch {
+            client.close()
             guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === old }) else { return }
             sessions[currentIndex].submitting = false; sessions[currentIndex].disconnectReason = error.localizedDescription
         }
     }
 
-    func disconnect(_ id: UUID, reason: String = "已在手机上断开，可点重连恢复。") {
+    func suspend() {
+        for index in sessions.indices where sessions[index].online {
+            let pair = sessions[index].client.pair
+            sessions[index].client.close()
+            sessions[index].client = LANClient(pair)
+        }
+    }
+
+    func disconnect(_ id: UUID, reason: String = "已在手机上断开，可点重连恢复。", manual: Bool = true) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[index].manualDisconnect = manual
         sessions[index].disconnectReason = reason; sessions[index].unread = false
         sessions[index].client.close()
         syncSplitPanes()
@@ -199,7 +218,7 @@ final class SessionStore: ObservableObject {
                 tag = newTag
             } catch {
                 if !Task.isCancelled, sessions.contains(where: { $0.id == item.id && $0.client === item.client && $0.online }) {
-                    disconnect(item.id, reason: error.localizedDescription)
+                    disconnect(item.id, reason: error.localizedDescription, manual: false)
                 }
                 return
             }
