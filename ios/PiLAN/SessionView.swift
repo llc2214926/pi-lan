@@ -79,9 +79,10 @@ struct SessionView: View {
     @MainActor private func load(_ cursor: String) async {
         guard !loading else { return }; loading = true
         defer { loading = false }
+        let snapshotID = item.snapshot.id
         do {
             let (next, _) = try await item.client.snapshot(before: cursor)
-            guard let next, next.id == item.snapshot.id else { throw LANFailure("会话已更换，请返回最新消息。") }
+            guard let next, next.id == snapshotID else { throw LANFailure("会话已更换，请返回最新消息。") }
             history = next; notice = ""
         } catch { notice = error.localizedDescription }
     }
