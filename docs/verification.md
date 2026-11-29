@@ -1,22 +1,14 @@
-# Pi LAN 交付核对 · 2026-11-28
+# 移动端与扫码配对：交付核对
 
-> 以下为早期 Pi 1.6.1 的历史验证；当前扩展要求 Pi 1.7.0 或更新的正式版。
+| 核对项 | 本次结果 |
+|---|---|
+| 扩展安装 | 在隔离的 Pi 1.7.0 配置目录中，从交付包执行本地安装，确认新进程的命令列表包含 `/lan`。 |
+| 终端配对 | `/lan` 展示临时浮层；Esc 只隐藏浮层。错误令牌、历史翻页和已有连接的条件轮询都不会收起新浮层，新的有效配对会收起浮层并更新状态栏。将半块字符还原为图像，用 Apple Vision 独立解码，普通长度及最长 IPv4 配对链接均能完整还原。 |
+| 同一 Pi 会话 | 在真实 Pi 1.7.0 的交互终端先完成一轮对话，再共享到 iOS 模拟器。手机能读到已有历史、发送消息、看到流式回复并停止当前一轮。核对电脑会话记录：只有一个会话，手机消息只出现一次，停止原因是 `aborted`。 |
+| 多会话 | 两个独立的局域网测试端点验证了剪贴板配对、未读标记、独立草稿、插话/排队、分屏分别发送及群发。通过手动断开、重新握手和轮换端点凭据，验证了离线分区、重连及扫码更新同一条记录；单条和批量删除、主题切换均通过。 |
+| 数据与权限 | iOS 拒绝不匹配的证书指纹和令牌。`/lan off` 关闭监听并撤销旧连接。三页共 87 条可见消息按序返回；不传隐藏思考、系统提示或工具私有参数。 |
+| 构建与产物 | TypeScript 类型检查通过。Xcode 工程的 Sources 阶段包含五个 Swift 源文件。用 Xcode 27.1 的 `swiftc` 和对应 SDK 分别编译 arm64 模拟器和设备版本。未签名 IPA 内只有设备可执行文件、Info.plist 和两个图标；Mach-O 平台为 `IOS`，最低版本 17.0，链接项均为 Apple 系统或 Swift 库。 |
 
-目标是让 iPhone 在局域网内阅读、继续或停止**电脑上已经运行的 Pi 会话**，而不是在手机上启动第二个代理。
+**验证范围：** iOS 模拟器通过电脑的局域网接口访问扩展；模型使用本地确定性回复，没有操作用户已有会话。[界面截图](iphone-session.png)来自模拟器的双会话场景。没有使用实体 iPhone 检验相机对屏扫码、跨设备通用剪贴板或真机签名安装，也没有将直接编译表述为 `xcodebuild archive` 成功。
 
-| 要求 | 对应交付 | 实际核验 |
-|---|---|---|
-| 可安装的 Pi 扩展 | `package.json`、`extension/index.ts` | 用独立的 Pi 配置目录执行 `pi install`；在新的真实 Pi CLI 进程中读取命令列表，确认注册了 `/lan`。没有更改日常使用的全局扩展配置。 |
-| 原生 iOS App | `ios/PiLAN.xcodeproj`、`dist/PiLAN-unsigned.ipa` | 对照工程的 Sources Build Phase 核对三个 Swift 文件；以 Apple iOS 及 iOS Simulator SDK 分别编译、链接。模拟器版实际安装并启动；IPA 中为 arm64 `IOS`，不是 `IOSSIMULATOR`，最低版本 17.0。 |
-| 同一局域网通讯 | `extension/bridge.ts`、`ios/PiLAN/LANClient.swift` | 扩展监听电脑 `en0` 的私有 IPv4 和随机端口，模拟器 App 通过该地址完成 HTTPS 读写，不使用 localhost 代替对外监听地址。正确证书和令牌通过；错误指纹或令牌均不能读取。 |
-| 阅读正在运行的同一会话 | `extension/index.ts`、`ios/PiLAN/SessionView.swift` | 在真实 Pi 交互模式中先发送桌面消息，完成一轮后才输入 `/lan`。App 显示了共享前的历史，并在后续回复未结束时显示流式文本。[模拟器截图](iphone-session.png)取自这次验证。 |
-| 从手机发消息和控制 | `pi.sendUserMessage`、`ctx.abort`；App 的「发送」「停止本轮」 | 从 App 的实际输入框发送 `hello from phone`，电脑和 App 都显示同一回复。该 Pi 会话的 JSONL 只有一份、该条用户消息只出现一次。App 停止另一轮后，电脑记录 `stopReason=aborted`。另用生产 Swift 网络客户端验证了运行中补充指令和相同请求编号不重复投递。 |
-| 手机只负责通讯 | `LANClient.swift`、IPA 文件表和 Mach-O 链接表 | IPA 仅含应用可执行文件、Info.plist 和图标。检查发布二进制的 26 个动态依赖，均为 Apple 系统或 Swift 库；没有 Pi、Node.js、模型、云端中转或模型密钥。 |
-
-还验证了 `/lan off` 会撤销原连接、两个共享端点的令牌不能互用、关闭一个不会影响另一个；三页共 87 条可见消息按序无遗漏，不会返回测试中的系统提示、隐藏思考和工具私有字段。
-
-**验证范围**：Pi 1.6.1 的真实 `InteractiveMode` 和 `SessionManager`，通过隔离的终端适配器输入按键，模型端使用本地确定性回复；手机端为 iPhone 17 模拟器（iOS 26.3.1）。不是对用户已有会话的接管，也不是实体 iPhone 无线链路实测。
-
-本机 `xcodebuild` 的系统 `DVTDownloads` 组件与 Xcode 27.1 不匹配，未改动系统组件。上述二进制直接用该 Xcode 的 `swiftc`、iOS SDK 和链接器构建；没有宣称 `xcodebuild archive` 或真机签名安装通过。IPA 需用户自行签名。
-
-本机详细证据（不含在分发包内）：`.local/ui-e2e.log`、`.local/wire-e2e.log`、`.local/lifecycle.log`、`.local/qa-67523ef5/records/`、`.local/dist-audit/device-libraries.txt`。
+本机记录：`.local/ui-redesign.log`、`.local/multi-redesign.log`、`.local/wire-redesign.log`。测试脚本、夹具和会话记录不随包发布。

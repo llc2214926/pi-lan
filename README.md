@@ -8,10 +8,10 @@
 
 需要 **Pi 1.7.0 或更新的正式版**，以及支持 `req -addext` 的 `openssl`。以下两种安装方式任选其一：
 
-**从 GitHub 安装**（需要 Git）：在本仓库页面点击 **Code → HTTPS**，复制仓库地址。在 Mac 终端执行以下命令，将示例 URL 换成复制的地址：
+**从 GitHub 安装**（需要 Git）：在 Mac 终端执行：
 
 ```sh
-pi install https://github.com/OWNER/pi-lan.git
+pi install https://github.com/llc2214926/pi-lan.git
 ```
 
 **从本地安装**：如果已有源码，在项目根目录执行 `pi install "$PWD"`。
@@ -20,19 +20,25 @@ pi install https://github.com/OWNER/pi-lan.git
 
 ### 手机（iOS 17 或更高版本）
 
-如果还没有源码，在 GitHub 仓库页点击 **Code → Download ZIP** 并解压。在 Mac 上用 Xcode 打开 `ios/PiLAN.xcodeproj`，在 **Signing & Capabilities → Team** 选择自己的开发团队；如有冲突，修改 Bundle Identifier。选择你的 iPhone 后运行。首次连接时允许 App 访问本地网络即可，不需要安装任何根证书。
+如果还没有源码，在 [llc2214926/pi-lan](https://github.com/llc2214926/pi-lan) 点击 **Code → Download ZIP** 并解压。在 Mac 上用 Xcode 打开 `ios/PiLAN.xcodeproj`，在 **Signing & Capabilities → Team** 选择自己的开发团队；如有冲突，修改 Bundle Identifier。选择你的 iPhone 后运行。首次连接时允许访问本地网络，使用扫码时再允许相机；不需要安装根证书。
 
 另提供[未签名 IPA](dist/PiLAN-unsigned.ipa)，供已有 iOS 签名工具的用户自行签名安装；它不是可直接安装的 App Store 包。如果本机 Xcode 提示必需插件无法加载，请先通过 Xcode 完成匹配组件的安装，或使用该 IPA 自行签名。
 
-## 连接和使用
+## 连接第一个会话
 
-1. 让 iPhone 和电脑连到同一 Wi-Fi。电脑也可以通过网线接入同一网段。
-2. 在**要共享的 Pi 终端**输入 `/lan`。如果列出多个接口，按提示输入 `/lan 本机局域网IP`。
-3. 把终端显示的完整 `pilan://…` 链接粘贴到 App 的「配对新会话」，点「连接会话」。使用 Mac 和 iPhone 的通用剪贴板时，可直接在 Mac 复制、iPhone 粘贴。
-4. 打开后即可看到配对前的对话以及之后的流式回复。点「查看更早的消息」翻页。在底部发送文字：空闲时启动新一轮；运行中则作为补充指令交给 Pi。点「停止本轮」不会退出电脑会话。
-5. 要控制另一个终端，先在那个终端执行 `/lan`，再回到 App 列表配对。每个链接只对应一个会话。
+1. 让 iPhone 和 Mac 连到同一 Wi-Fi；Mac 也可以用网线接入同一网段。
+2. 在**要共享的 Pi 终端**输入 `/lan`。如果提示有多个网络接口，按提示指定手机同网段的本机地址。
+3. 在 App 点「扫码」，对准终端里的二维码。连接成功后手机显示已有对话，电脑自动收起二维码。按 `Esc` 只隐藏二维码，不会关闭共享。
 
-**关闭共享**：在电脑输入 `/lan off`，已连接的手机随即失去访问权。退出 Pi、重新加载扩展或更换会话也会关闭共享；再次开启后请复制新链接。App 不保存配对密钥到磁盘，退出 App 进程后需要重新配对。
+**不方便扫码？** 在终端浮层按 `C` 复制完整配对链接，再在 App 的「粘贴链接」里填入并点「连接会话」。开启 Apple 通用剪贴板时，也可在扫码页点「一键连接」。点开 `pilan://` 链接只会填入配对表单，不会直接连接。
+
+## 在手机上使用
+
+- **对话**：阅读流式回复、展开工具结果、翻看更早的消息。Pi 空闲时，发送会开始新一轮；运行时，可选 **Steer 插话**或 **Follow-up 排队**。「停止」只停止当前一轮，不退出电脑会话。
+- **多个终端**：在另一个 Pi 终端执行 `/lan` 并扫码。点顶部标签切换，会话各自保留草稿；`NEW` 表示有未读回复。「分屏」可同时查看上下两个会话，分别发消息；需要发同一条指令时，在「多会话群发」里勾选接收会话。
+- **断开与重连**：「链接」页分开列出通信中和已断开的会话。恢复同一 Wi-Fi 后点「重连」；若电脑重新开启了共享，请重新扫码更新。删除记录或清空已断开记录不会删除电脑上的对话。
+
+**撤销共享**：在电脑输入 `/lan off`，旧链接立即失效。退出 Pi、重新加载扩展或更换会话也会停止共享。App 不把配对密钥写入磁盘，退出 App 进程后需重新配对。
 
 ## 使用边界
 
@@ -42,4 +48,4 @@ pi install https://github.com/OWNER/pi-lan.git
 
 ## 手机界面
 
-<img src="docs/iphone-session.png" width="285" alt="iPhone 同时显示电脑上的原有对话、从手机发出的消息和同一会话的回复">
+<img src="docs/iphone-session.png" width="285" alt="iPhone 终端风对话界面：顶部两个会话标签，下方显示工具结果、Pi 的流式回复和插话控件">

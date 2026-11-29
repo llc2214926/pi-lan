@@ -24,14 +24,20 @@ export class RequestError extends Error {
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
 
-export type Line = { id: string; role: string; text: string };
-export type Snapshot = { id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null };
+export type Line = { id: string; role: string; text: string; time?: number; tool?: string; state?: "running" | "done" | "error" };
+export type Snapshot = {
+  id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null;
+  host?: string; cwd?: string; branch?: string; model?: string; tokens?: number; percent?: number; activeTools?: Line[];
+};
+
+export type DeliverMode = "steer" | "followUp";
 
 type Actions = {
   revision(): string;
   snapshot(before: string | null): Snapshot;
-  message(text: string): void;
+  message(text: string, deliverAs?: DeliverMode): void;
   abort(): void;
+  onPair?(): void;
 };
 
 function reply(res: ServerResponse, status: number, data?: unknown) {
@@ -39,7 +45,7 @@ function reply(res: ServerResponse, status: number, data?: unknown) {
   res.end(data === undefined ? undefined : JSON.stringify(data));
 }
 
-async function messageBody(req: IncomingMessage): Promise<{ id: string; text: string }> {
+async function messageBody(req: IncomingMessage): Promise<{ id: string; text: string; deliverAs?: DeliverMode }> {
   if (req.headers["content-type"]?.split(";")[0].trim() !== "application/json") throw new RequestError(415, "需要 JSON");
   const chunks: Buffer[] = [];
   let size = 0;
@@ -56,7 +62,9 @@ async function messageBody(req: IncomingMessage): Promise<{ id: string; text: st
       !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(body.id) || !("text" in body) ||
       typeof body.text !== "string" || !body.text.trim()) throw new RequestError(400, "需要消息编号和非空文本");
   if (Buffer.byteLength(body.text) > 32768) throw new RequestError(413, "消息超过 32 KiB");
-  return { id: body.id.toLowerCase(), text: body.text };
+  const deliverAs = "deliverAs" in body ? body.deliverAs : undefined;
+  if (deliverAs !== undefined && deliverAs !== "steer" && deliverAs !== "followUp") throw new RequestError(400, "投递模式无效");
+  return { id: body.id.toLowerCase(), text: body.text, deliverAs };
 }
 
 export async function startBridge(nic: Interface, actions: Actions) {
@@ -84,13 +92,16 @@ export async function startBridge(nic: Interface, actions: Actions) {
         const tag = '"' + createHash("sha256").update(JSON.stringify([before, actions.revision()])).digest("base64url") + '"';
         res.setHeader("ETag", tag);
         if (req.headers["if-none-match"] === tag) return reply(res, 304);
-        return reply(res, 200, actions.snapshot(before));
+        const snapshot = actions.snapshot(before);
+        // A new pairing is an unconditional latest-page read, not another phone's background poll.
+        if (before === null && !req.headers["if-none-match"]) actions.onPair?.();
+        return reply(res, 200, snapshot);
       }
       if (req.method === "POST" && url.pathname === "/v1/message") {
         const body = await messageBody(req);
         if (closed) return reply(res, 410);
         if (!accepted.has(body.id)) {
-          actions.message(body.text);
+          actions.message(body.text, body.deliverAs);
           accepted.add(body.id);
           if (accepted.size > 256) accepted.delete(accepted.values().next().value!);
         }
