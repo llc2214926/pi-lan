@@ -34,6 +34,20 @@ extension Color {
     }
 }
 
+extension TUITheme {
+    func color(for cls: String?) -> Color? {
+        switch cls {
+        case "todo": accent
+        case "agent", "run", "dock-line-run": blue
+        case "warn", "dock-line-warn": yellow
+        case "err", "dock-line-err": red
+        case "ok", "dock-line-ok": green
+        case "dock-line-hi": text
+        default: nil
+        }
+    }
+}
+
 struct PairedSession: Identifiable {
     let id = UUID()
     let index: Int
@@ -49,6 +63,7 @@ struct PairedSession: Identifiable {
     var submitting = false
     var notice = ""
     var deliverMode: DeliverMode = .steer
+    var dockDetails: DockDetails?
 
     var online: Bool { disconnectReason == nil }
     var busy: Bool { online && snapshot.busy }
@@ -103,6 +118,7 @@ final class SessionStore: ObservableObject {
         // Re-scanning a rotated credential replaces only the verified session, never a namesake.
         if let index = sessions.firstIndex(where: { $0.client.pair == client.pair || (!$0.online && $0.snapshot.id == value.id && $0.client.pair.base.host == client.pair.base.host) }) {
             sessions[index].client.close()
+            sessions[index].dockDetails = nil
             sessions[index].client = client; sessions[index].snapshot = value; sessions[index].etag = tag
             sessions[index].manualDisconnect = false; sessions[index].disconnectReason = nil; sessions[index].notice = ""; sessions[index].submitting = false
             if !alias.isEmpty { sessions[index].alias = alias }
@@ -171,6 +187,19 @@ final class SessionStore: ObservableObject {
     }
     func select(_ id: UUID) { activeSessionID = id; markRead([id]) }
 
+    func refreshDock(_ item: PairedSession) async throws {
+        guard item.online, let rev = item.snapshot.dockRev, item.dockDetails?.dockRev != rev,
+              item.snapshot.dockBlocks == nil && item.snapshot.dockFooter == nil else { return }
+        let full = try await item.client.dockDetails()
+        try Task.checkCancellation()
+        guard full.id == item.snapshot.id else { throw LANFailure("会话已更换，请重新扫码。") }
+        // A poll, reconnect or re-pair can finish while the detail request is in flight.
+        guard full.dockRev == rev, let index = sessions.firstIndex(where: {
+            $0.id == item.id && $0.online && $0.client === item.client && $0.snapshot.dockRev == rev
+        }) else { return }
+        sessions[index].dockDetails = full
+    }
+
     func draft(for id: UUID) -> Binding<String> {
         Binding(get: { self.sessions.first { $0.id == id }?.draft ?? "" }, set: { text in
             if let index = self.sessions.firstIndex(where: { $0.id == id }) { self.sessions[index].draft = text }
@@ -203,16 +232,17 @@ final class SessionStore: ObservableObject {
     }
 
     func poll(_ item: PairedSession) async {
-        var tag = item.etag
+        var tag = item.etag, previous = item.snapshot
         while !Task.isCancelled {
             do {
-                let (next, newTag) = try await item.client.snapshot(tag: tag)
+                let (next, newTag) = try await item.client.snapshot(tag: tag, previous: previous)
                 try Task.checkCancellation()
                 guard let index = sessions.firstIndex(where: { $0.id == item.id && $0.online && $0.client === item.client }) else { return }
                 if let next {
                     let old = sessions[index].snapshot
                     guard old.id == next.id else { throw LANFailure("原会话已更换，请重新扫码。") }
                     if !visibleIDs.contains(item.id) && (old.messages.last?.id != next.messages.last?.id || old.live != next.live) { sessions[index].unread = true }
+                    previous = next
                     sessions[index].snapshot = next; sessions[index].etag = newTag
                 }
                 tag = newTag

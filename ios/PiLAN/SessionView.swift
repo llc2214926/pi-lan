@@ -5,8 +5,13 @@ struct SessionView: View {
     @EnvironmentObject private var store: SessionStore
     @ViewState private var history: Snapshot?
     @ViewState private var loading = false
-    @ViewState private var expandedTools: Set<String> = []
+    @ViewState private var expandedSegments: Set<String> = []
     @ViewState private var notice = ""
+    @ViewState private var dockOpen = false
+    @ViewState private var dockError = ""
+    @ViewState private var dockAttempt = 0
+    @Environment(\.scenePhase) private var phase
+    @ViewState private var collapsedBlocks: Set<String> = []
     @FocusState private var draftFocused: Bool
     @ViewState private var showPrompts = false
     @ViewState private var showBroadcast = false
@@ -27,6 +32,7 @@ struct SessionView: View {
                 Text(reason).font(.caption).foregroundStyle(theme.red).padding(6).frame(maxWidth: .infinity).background(theme.redBg)
             }
             transcript
+            tuiDock.id(ObjectIdentifier(item.client))
             HStack(spacing: 7) {
                 Text(history != nil ? "历史消息" : status).accessibilityIdentifier("status")
                 Rectangle().fill(theme.border).frame(height: 1)
@@ -46,6 +52,82 @@ struct SessionView: View {
         }.sheet(isPresented: $showPrompts) { promptsSheet }
             .sheet(isPresented: $showBroadcast) { BroadcastForm(store: store) { notice = $0; showBroadcast = false } }
     }
+    private var tuiDock: some View {
+        Group {
+            if history == nil, item.online, let summary = item.snapshot.dockSummary, !summary.isEmpty {
+                let rev = item.snapshot.dockRev
+                let details = item.dockDetails?.dockRev == rev ? item.dockDetails : nil
+                let blocks = details?.dockBlocks ?? item.snapshot.dockBlocks
+                let footer = details?.dockFooter ?? item.snapshot.dockFooter
+                VStack(spacing: 0) {
+                    Button { dockOpen.toggle() } label: {
+                        HStack(spacing: 6) {
+                            Text(dockOpen ? "▾" : "▸").foregroundStyle(theme.accent).bold()
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 5) {
+                                    ForEach(Array(summary.enumerated()), id: \.offset) { _, chip in
+                                        let tone = theme.color(for: chip.cls)
+                                        Text(chip.text).font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(tone ?? theme.muted)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .panel((tone ?? theme.surface).opacity(tone == nil ? 1 : 0.13), (tone ?? theme.border).opacity(tone == nil ? 1 : 0.42))
+                                    }
+                                }
+                            }
+                            Text("r\(rev ?? 0) · \(dockOpen ? "收起" : "展开")").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(theme.dim)
+                        }.padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle()).background(theme.accent.opacity(0.06))
+                    }.buttonStyle(.plain).accessibilityIdentifier("dockToggle")
+                    if dockOpen {
+                        ScrollView {
+                            VStack(spacing: 6) {
+                                if blocks == nil && footer == nil {
+                                    if !dockError.isEmpty { Button("\(dockError) · 重试") { dockAttempt += 1 } }
+                                    else { Text(rev == nil ? "暂无状态详情" : "正在读取状态…").foregroundStyle(theme.muted) }
+                                }
+                                ForEach(blocks ?? [], id: \.key) { blk in
+                                    let collapsed = collapsedBlocks.contains(blk.key)
+                                    VStack(spacing: 0) {
+                                        Button {
+                                            if collapsed { collapsedBlocks.remove(blk.key) } else { collapsedBlocks.insert(blk.key) }
+                                        } label: {
+                                            HStack {
+                                                Text(collapsed ? "▸" : "▾").foregroundStyle(theme.accent)
+                                                Text(blk.title).bold().lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                if let meta = blk.meta { Text(meta).font(.system(size: 9.5)).foregroundStyle(theme.muted) }
+                                            }.font(.system(size: 10.5, design: .monospaced)).padding(.horizontal, 8).padding(.vertical, 5)
+                                                .contentShape(Rectangle()).background(theme.surface2)
+                                        }.buttonStyle(.plain).accessibilityIdentifier("dockBlock-\(blk.key)")
+                                        if !collapsed, let lines = blk.lines, !lines.isEmpty {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                ForEach(Array(lines.enumerated()), id: \.offset) { _, ln in
+                                                    Text(verbatim: ln.text).foregroundStyle(theme.color(for: ln.cls) ?? theme.muted)
+                                                }
+                                            }.font(.system(size: 10, design: .monospaced)).padding(.horizontal, 8).padding(.vertical, 5)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                    }.panel(theme.surface, theme.border)
+                                }
+                                if let footer, !footer.isEmpty {
+                                    Text(verbatim: footer.joined(separator: " · "))
+                                        .font(.system(size: 9.8, design: .monospaced)).foregroundStyle(theme.muted)
+                                        .padding(.horizontal, 8).padding(.vertical, 5).frame(maxWidth: .infinity, alignment: .leading)
+                                        .panel(theme.bg, theme.border)
+                                }
+                            }.padding(.horizontal, 10).padding(.vertical, 6)
+                        }.frame(maxHeight: 224).background(theme.bgDeep)
+                            .task(id: phase == .active ? [rev ?? -1, dockAttempt] : []) {
+                                guard phase == .active else { return }
+                                dockError = ""
+                                do { try await store.refreshDock(item) }
+                                catch { if !Task.isCancelled { dockError = error.localizedDescription } }
+                            }
+                    }
+                }.background(theme.bgDeep).overlay(alignment: .top) { Rectangle().fill(theme.border).frame(height: 1) }
+            }
+        }
+    }
+
     private var status: String {
         if !item.online { return item.submitting ? "⠋ 正在恢复连接" : "未连接" }
         if item.failed { return "Pi 出错" }
@@ -73,6 +155,12 @@ struct SessionView: View {
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            }.onChange(of: item.snapshot.live) { old, next in
+                guard let old, next == nil || old.time != next?.time,
+                      expandedSegments.remove(old.id) != nil, let time = old.time else { return }
+                if let final = item.snapshot.messages.last(where: { $0.role == "assistant" && $0.time == time }) {
+                    expandedSegments.insert(final.id)
+                }
             }.onChange(of: [page.messages.last?.id, page.live?.text, page.activeTools?.last?.id], initial: true) { _, _ in
                 if history == nil { scroll.scrollTo("bottom", anchor: .bottom) }
             }
@@ -184,41 +272,60 @@ private struct BroadcastForm: View {
 }
 
 private extension SessionView {
+    func toggleSegment(_ id: String) {
+        if expandedSegments.contains(id) { expandedSegments.remove(id) } else { expandedSegments.insert(id) }
+    }
     @ViewBuilder func message(_ line: ChatLine, streaming: Bool = false) -> some View {
-        switch line.role {
-        case "user":
+        if line.role == "user" {
             VStack(alignment: .leading, spacing: 4) {
                 HStack { Text("› YOU"); Spacer(); timestamp(line) }.font(.caption2.monospaced()).foregroundStyle(theme.blue)
                 Text(verbatim: line.text).textSelection(.enabled)
             }.font(.callout).padding(10).frame(maxWidth: .infinity, alignment: .leading).panel(theme.userBg, theme.blue.opacity(0.25))
                 .overlay(alignment: .leading) { Rectangle().fill(theme.blue).frame(width: 3) }
+        } else {
+            let expanded = expandedSegments.contains(line.id)
+            Button { toggleSegment(line.id) } label: {
+                output(line, streaming: streaming, expanded: expanded).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityIdentifier("segment-\(line.id)")
+                .accessibilityValue(expanded ? "已展开" : "已折叠")
+        }
+    }
+    @ViewBuilder func output(_ line: ChatLine, streaming: Bool, expanded: Bool) -> some View {
+        switch line.role {
         case "tool":
             let parts = line.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             let running = line.state == "running", failed = line.state == "error" || (line.state == nil && parts.first?.hasSuffix(" · 失败") == true)
-            let color = running ? theme.yellow : (failed ? theme.red : theme.green), expanded = expandedTools.contains(line.id)
+            let color = running ? theme.yellow : (failed ? theme.red : theme.green)
             VStack(alignment: .leading, spacing: 5) {
-                Button {
-                    if expanded { expandedTools.remove(line.id) } else { expandedTools.insert(line.id) }
-                } label: {
-                    HStack {
-                        Text(expanded ? "▾" : "▸"); Text("→ \(line.tool ?? String(parts.first ?? "工具"))").bold().lineLimit(1)
-                        if line.tool == "bash", parts.first?.hasPrefix("$ ") == true { Text(String(parts[0])).lineLimit(1).foregroundStyle(theme.muted) }
-                        Spacer(); Text(running ? "运行中" : (failed ? "失败" : "完成")).foregroundStyle(color)
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
+                HStack {
+                    Text(expanded ? "▾" : "▸"); Text("→ \(line.tool ?? String(parts.first ?? "工具"))").bold().lineLimit(1)
+                    if line.tool == "bash", parts.first?.hasPrefix("$ ") == true { Text(String(parts[0])).lineLimit(1).foregroundStyle(theme.muted) }
+                    Spacer(); Text("\(running ? "运行中" : (failed ? "失败" : "完成")) · \(expanded ? "收起" : "2行")").foregroundStyle(color)
+                }
                 if parts.count > 1 {
                     Text(verbatim: String(parts[1])).lineLimit(expanded ? nil : 2).textSelection(.enabled).foregroundStyle(theme.muted)
                 }
-            }.font(.caption.monospaced()).padding(9).panel(color.opacity(0.12), color.opacity(0.42))
+            }.font(.caption.monospaced()).padding(9).frame(maxWidth: .infinity, alignment: .leading)
+                .panel(color.opacity(0.12), color.opacity(0.42))
         case "notice":
-            Text(verbatim: "ⓘ \(line.text)").font(.caption.monospaced()).padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading).panel(theme.noticeBg, theme.accent, dashed: true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack { Text("\(expanded ? "▾" : "▸") ⓘ NOTICE"); Spacer(); Text(expanded ? "收起" : "2行").font(.system(size: 10)) }
+                    .font(.caption2.monospaced()).foregroundStyle(theme.accent)
+                Text(verbatim: line.text).font(.caption.monospaced()).lineLimit(expanded ? nil : 2).textSelection(.enabled)
+            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                .panel(theme.noticeBg, theme.accent, dashed: true)
         default:
             VStack(alignment: .leading, spacing: 4) {
-                HStack { Text("◆ PI"); if streaming { Text("STREAMING").foregroundStyle(theme.yellow) } else { timestamp(line) } }
-                    .font(.caption2.monospaced()).foregroundStyle(theme.accent)
-                Text(verbatim: line.text + (streaming ? " ▍" : "")).font(.callout).textSelection(.enabled)
-            }
+                HStack {
+                    Text(expanded ? "▾" : "▸"); Text("◆ PI")
+                    if streaming { Text("STREAMING").foregroundStyle(theme.yellow) } else { timestamp(line) }
+                    Spacer(); Text(expanded ? "收起为2行" : "默认2行 · 点击展开").font(.system(size: 10)).foregroundStyle(theme.muted)
+                }.font(.caption2.monospaced()).foregroundStyle(theme.accent)
+                Text(verbatim: line.text + (streaming ? " ▍" : ""))
+                    .font(.callout).textSelection(.enabled)
+                    .lineLimit(expanded ? nil : 2)
+            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                .panel(theme.surface, theme.border)
         }
     }
     @ViewBuilder func timestamp(_ line: ChatLine) -> some View {

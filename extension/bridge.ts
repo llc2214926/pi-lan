@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync, randomBytes, timingSafeEqual, X509Cert
 import { createServer } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIPv4, Socket } from "node:net";
+import type { DockFields } from "./dock.ts";
 import { networkInterfaces } from "node:os";
 
 export type Interface = { name: string; address: string; netmask: string };
@@ -25,7 +26,7 @@ export class RequestError extends Error {
 }
 
 export type Line = { id: string; role: string; text: string; time?: number; tool?: string; state?: "running" | "done" | "error" };
-export type Snapshot = {
+export type Snapshot = DockFields & {
   id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null;
   host?: string; cwd?: string; branch?: string; model?: string; tokens?: number; percent?: number; activeTools?: Line[];
 };
@@ -35,6 +36,7 @@ export type DeliverMode = "steer" | "followUp";
 type Actions = {
   revision(): string;
   snapshot(before: string | null): Snapshot;
+  dock?(full: boolean): { id: string } & DockFields;
   message(text: string, deliverAs?: DeliverMode): void;
   abort(): void;
   onPair?(): void;
@@ -88,13 +90,22 @@ export async function startBridge(nic: Interface, actions: Actions) {
       if (req.headers.origin) return reply(res, 403, { error: "不接受浏览器请求" });
       const url = new URL(req.url ?? "/", "https://local.invalid");
       if (req.method === "GET" && url.pathname === "/v1/session") {
-        const before = url.searchParams.get("before");
-        const tag = '"' + createHash("sha256").update(JSON.stringify([before, actions.revision()])).digest("base64url") + '"';
+        const before = url.searchParams.get("before"), fullDock = before === null && url.searchParams.get("dock") === "full";
+        const dock = before === null ? actions.dock?.(fullDock) : undefined;
+        const version = [before, fullDock, fullDock && dock ? dock.id : actions.revision()];
+        const base = createHash("sha256").update(JSON.stringify(version)).digest("base64url");
+        const tag = `"${base}.${dock?.dockRev ?? 0}"`, previous = req.headers["if-none-match"];
         res.setHeader("ETag", tag);
-        if (req.headers["if-none-match"] === tag) return reply(res, 304);
-        const snapshot = actions.snapshot(before);
+        if (previous === tag) return reply(res, 304);
+        // Only opted-in clients can merge a dock-only change into a cached transcript.
+        if (dock && url.searchParams.get("dock") === "summary" && previous?.startsWith(`"${base}.`)) {
+          res.setHeader("X-PiLAN-Delta", "dock");
+          return reply(res, 200, dock);
+        }
+        if (fullDock && dock) return reply(res, 200, dock);
+        const snapshot = { ...actions.snapshot(before), ...dock };
         // A new pairing is an unconditional latest-page read, not another phone's background poll.
-        if (before === null && !req.headers["if-none-match"]) actions.onPair?.();
+        if (before === null && !fullDock && !req.headers["if-none-match"]) actions.onPair?.();
         return reply(res, 200, snapshot);
       }
       if (req.method === "POST" && url.pathname === "/v1/message") {

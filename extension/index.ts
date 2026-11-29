@@ -4,10 +4,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { VERSION, type ExtensionAPI, type ExtensionContext, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { interfaces, RequestError, startBridge, type Line } from "./bridge.ts";
+import { observeDock } from "./dock.ts";
 import { renderQrHalfBlocks } from "./qr.ts";
 
 type Message = MessageEndEvent["message"];
 type Block = { type: string; text?: string; name?: string };
+
 function visibleText(content: string | readonly Block[]) {
   if (typeof content === "string") return content;
   return content.map(b => {
@@ -105,8 +107,13 @@ export default function (pi: ExtensionAPI) {
   let share: Awaited<ReturnType<typeof startBridge>> | undefined;
   let live: Message | undefined;
   const activeTools = new Map<string, Line>();
+  let dock: ReturnType<typeof observeDock> | undefined;
   let revision = 0, generation = 0, paired = false;
   let overlay: AbortController | undefined;
+  pi.on("session_start", (_e, ctx) => {
+    dock?.dispose();
+    dock = ctx.mode === "tui" ? observeDock(ctx.ui, ctx.sessionManager.getSessionId()) : undefined;
+  });
   pi.on("message_update", e => { if (share) { live = e.message; revision++; } });
   pi.on("message_end", e => { if (e.message.role === "assistant") { live = undefined; revision++; } });
   pi.on("tool_execution_start", e => {
@@ -116,12 +123,13 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("tool_execution_end", e => { if (activeTools.delete(e.toolCallId)) revision++; });
   pi.on("agent_end", () => { live = undefined; activeTools.clear(); revision++; });
+
   function close() {
     generation++;
     share?.close(); share = undefined; live = undefined; paired = false; activeTools.clear();
     overlay?.abort(); overlay = undefined;
   }
-  pi.on("session_shutdown", close);
+  pi.on("session_shutdown", () => { close(); dock?.dispose(); dock = undefined; });
 
   pi.registerCommand("lan", {
     description: "共享当前会话到 iPhone：/lan [本机局域网 IP]，关闭用 /lan off",
@@ -142,6 +150,7 @@ export default function (pi: ExtensionAPI) {
         try {
           const next = await startBridge(nic, {
             revision: () => JSON.stringify([ctx.sessionManager.getLeafId(), name(), ctx.model?.id, ctx.thinkingLevel, ctx.isIdle(), revision]),
+            dock: full => dock?.snapshot(full) ?? { id: ctx.sessionManager.getSessionId() },
             snapshot: before => {
               const usage = ctx.getContextUsage?.();
               return { id: ctx.sessionManager.getSessionId(), name: name(), busy: !ctx.isIdle(), host, cwd, branch,

@@ -41,6 +41,8 @@ struct ChatLine: Decodable, Identifiable, Equatable {
     let time: Double?
     let tool, state: String?
 }
+struct DockLine: Decodable, Equatable { let cls: String?; let text: String }
+struct DockBlock: Decodable, Equatable { let key, title: String; let meta: String?; let lines: [DockLine]? }
 struct Snapshot: Decodable {
     let id, name: String
     let busy: Bool
@@ -51,12 +53,24 @@ struct Snapshot: Decodable {
     let host, cwd, branch, model: String?
     let tokens: Int?
     let percent: Double?
+    var dockRev: Int?
+    var dockSummary: [DockLine]?
+    var dockBlocks: [DockBlock]?
+    var dockFooter: [String]?
 
     var contextLabel: String? {
         guard let tokens else { return nil }
         return [tokens.formatted(.number.notation(.compactName)), percent.map { "\($0.formatted(.number.precision(.fractionLength(0))))%" }]
             .compactMap { $0 }.joined(separator: " · ")
     }
+}
+
+struct DockDetails: Decodable {
+    let id: String
+    let dockRev: Int?
+    let dockSummary: [DockLine]?
+    let dockBlocks: [DockBlock]?
+    let dockFooter: [String]?
 }
 
 private final class PinnedServer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -99,10 +113,11 @@ final class LANClient {
     func close() { session.invalidateAndCancel() }
     deinit { close() }
 
-    private func request(_ path: String, method: String = "GET", before: String? = nil, tag: String? = nil,
-                         body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
+    private func request(_ path: String, method: String = "GET", before: String? = nil, dock: String? = nil,
+                         tag: String? = nil, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
         var url = pair.base.appendingPathComponent("v1").appendingPathComponent(path)
         if let before { url.append(queryItems: [URLQueryItem(name: "before", value: before)]) }
+        if let dock { url.append(queryItems: [URLQueryItem(name: "dock", value: dock)]) }
         var outgoing = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         outgoing.httpMethod = method; outgoing.httpBody = body
         outgoing.setValue("Bearer \(pair.token)", forHTTPHeaderField: "Authorization")
@@ -132,10 +147,23 @@ final class LANClient {
         default: throw LANFailure("电脑拒绝了请求（HTTP \(http.statusCode)）。")
         }
     }
-    func snapshot(before: String? = nil, tag: String? = nil) async throws -> (Snapshot?, String?) {
-        let (data, http) = try await request("session", before: before, tag: tag)
+    func dockDetails() async throws -> DockDetails {
+        let (data, _) = try await request("session", dock: "full")
+        return try JSONDecoder().decode(DockDetails.self, from: data)
+    }
+    func snapshot(before: String? = nil, tag: String? = nil, previous: Snapshot? = nil) async throws -> (Snapshot?, String?) {
+        let wantsDelta = before == nil && tag != nil && previous != nil
+        let (data, http) = try await request("session", before: before, dock: wantsDelta ? "summary" : nil, tag: tag)
         if http.statusCode == 304 { return (nil, tag) }
-        return (try JSONDecoder().decode(Snapshot.self, from: data), http.value(forHTTPHeaderField: "ETag"))
+        let nextTag = http.value(forHTTPHeaderField: "ETag")
+        if var cached = previous, http.value(forHTTPHeaderField: "X-PiLAN-Delta") == "dock" {
+            let delta = try JSONDecoder().decode(DockDetails.self, from: data)
+            guard delta.id == cached.id else { throw LANFailure("原会话已更换，请重新扫码。") }
+            cached.dockRev = delta.dockRev; cached.dockSummary = delta.dockSummary
+            cached.dockBlocks = nil; cached.dockFooter = nil
+            return (cached, nextTag)
+        }
+        return (try JSONDecoder().decode(Snapshot.self, from: data), nextTag)
     }
     func send(_ text: String, id: UUID, deliverAs: DeliverMode = .steer) async throws {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw LANFailure("不能发送空消息。") }
