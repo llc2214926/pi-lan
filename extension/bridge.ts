@@ -36,7 +36,7 @@ export type DeliverMode = "steer" | "followUp";
 type Actions = {
   revision(): string;
   snapshot(before: string | null): Snapshot;
-  dock?(full: boolean): { id: string } & DockFields;
+  dock?(full: boolean, structured: boolean, watching: boolean): { id: string } & DockFields;
   message(text: string, deliverAs?: DeliverMode): void;
   abort(): void;
   onPair?(): void;
@@ -91,8 +91,9 @@ export async function startBridge(nic: Interface, actions: Actions) {
       const url = new URL(req.url ?? "/", "https://local.invalid");
       if (req.method === "GET" && url.pathname === "/v1/session") {
         const before = url.searchParams.get("before"), fullDock = before === null && url.searchParams.get("dock") === "full";
-        const dock = before === null ? actions.dock?.(fullDock) : undefined;
-        const version = [before, fullDock, fullDock && dock ? dock.id : actions.revision()];
+        const format = req.headers["x-pilan-dock"], structured = format === "2" || format === "2-open";
+        const dock = before === null ? actions.dock?.(fullDock, structured, format === "2-open") : undefined;
+        const version = [before, fullDock, structured, fullDock && dock ? dock.id : actions.revision()];
         const base = createHash("sha256").update(JSON.stringify(version)).digest("base64url");
         const tag = `"${base}.${dock?.dockRev ?? 0}"`, previous = req.headers["if-none-match"];
         res.setHeader("ETag", tag);
@@ -137,7 +138,8 @@ export async function startBridge(nic: Interface, actions: Actions) {
   const bound = server.address();
   if (!bound || typeof bound === "string") { server.close(); throw new Error("没有可用端口"); }
   return {
-    link: `pilan://${nic.address}:${bound.port}/#${pin}.${token}`,
+    // The empty path saves the byte that keeps even a 15-character IPv4 + 5-digit port in QR v5.
+    link: `pilan://${nic.address}:${bound.port}#${pin}.${token}`,
     close() { closed = true; server.close(); for (const socket of sockets) socket.destroy(); accepted.clear(); },
   };
 }

@@ -42,6 +42,26 @@ struct ChatLine: Decodable, Identifiable, Equatable {
     let tool, state: String?
 }
 struct DockLine: Decodable, Equatable { let cls: String?; let text: String }
+struct DockSummary: Decodable {
+    let chips: [DockLine]
+    private enum Keys: String, CodingKey { case todos, workflow, diagnostics, statuses }
+    init(from decoder: Decoder) throws {
+        if var array = try? decoder.unkeyedContainer() {
+            var legacy: [DockLine] = []
+            while !array.isAtEnd { legacy.append(try array.decode(DockLine.self)) }
+            chips = legacy; return
+        }
+        let values = try decoder.container(keyedBy: Keys.self)
+        var result: [DockLine] = []
+        if let todos = try values.decodeIfPresent(String.self, forKey: .todos) { result.append(DockLine(cls: "todo", text: "Todos \(todos)")) }
+        if let workflow = try values.decodeIfPresent(String.self, forKey: .workflow) { result.append(DockLine(cls: "agent", text: workflow)) }
+        if let diag = try values.decodeIfPresent(String.self, forKey: .diagnostics) {
+            result.append(DockLine(cls: diag.contains("E") && !diag.hasPrefix("●0E") ? "err" : "warn", text: diag))
+        }
+        result += try (values.decodeIfPresent([String].self, forKey: .statuses) ?? []).map { DockLine(cls: nil, text: $0) }
+        chips = result
+    }
+}
 struct DockBlock: Decodable, Equatable { let key, title: String; let meta: String?; let lines: [DockLine]? }
 struct Snapshot: Decodable {
     let id, name: String
@@ -54,7 +74,7 @@ struct Snapshot: Decodable {
     let tokens: Int?
     let percent: Double?
     var dockRev: Int?
-    var dockSummary: [DockLine]?
+    var dockSummary: DockSummary?
     var dockBlocks: [DockBlock]?
     var dockFooter: [String]?
 
@@ -68,7 +88,7 @@ struct Snapshot: Decodable {
 struct DockDetails: Decodable {
     let id: String
     let dockRev: Int?
-    let dockSummary: [DockLine]?
+    let dockSummary: DockSummary?
     let dockBlocks: [DockBlock]?
     let dockFooter: [String]?
 }
@@ -102,6 +122,8 @@ private final class PinnedServer: NSObject, URLSessionTaskDelegate, @unchecked S
 final class LANClient {
     let pair: Pairing
     private let session: URLSession
+    private let lifecycle = NSLock()
+    private var closed = false, inFlight = 0
     init(_ pair: Pairing) {
         self.pair = pair
         let config = URLSessionConfiguration.ephemeral
@@ -110,11 +132,18 @@ final class LANClient {
         config.timeoutIntervalForRequest = 4; config.timeoutIntervalForResource = 7
         session = URLSession(configuration: config, delegate: PinnedServer(pair), delegateQueue: nil)
     }
-    func close() { session.invalidateAndCancel() }
+    func close() {
+        lifecycle.withLock {
+            guard !closed else { return }
+            closed = true
+            if inFlight == 0 { session.invalidateAndCancel() }
+            else { session.getAllTasks { tasks in tasks.forEach { $0.cancel() } } }
+        }
+    }
     deinit { close() }
 
     private func request(_ path: String, method: String = "GET", before: String? = nil, dock: String? = nil,
-                         tag: String? = nil, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
+                         watching: Bool = false, tag: String? = nil, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
         var url = pair.base.appendingPathComponent("v1").appendingPathComponent(path)
         if let before { url.append(queryItems: [URLQueryItem(name: "before", value: before)]) }
         if let dock { url.append(queryItems: [URLQueryItem(name: "dock", value: dock)]) }
@@ -122,10 +151,24 @@ final class LANClient {
         outgoing.httpMethod = method; outgoing.httpBody = body
         outgoing.setValue("Bearer \(pair.token)", forHTTPHeaderField: "Authorization")
         outgoing.setValue(tag, forHTTPHeaderField: "If-None-Match")
+        if path == "session", before == nil { outgoing.setValue(watching ? "2-open" : "2", forHTTPHeaderField: "X-PiLAN-Dock") }
         if body != nil { outgoing.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        // data(for:) creates its task asynchronously. Never invalidate the session in that gap.
+        try Task.checkCancellation()
+        try lifecycle.withLock {
+            guard !closed else { throw CancellationError() }
+            inFlight += 1
+        }
+        defer {
+            lifecycle.withLock {
+                inFlight -= 1
+                if closed && inFlight == 0 { session.invalidateAndCancel() }
+            }
+        }
         let data: Data, response: URLResponse
         do { (data, response) = try await session.data(for: outgoing) }
         catch let error as URLError {
+            if lifecycle.withLock({ closed }) { throw CancellationError() }
             switch error.code {
             case .cancelled where !Task.isCancelled,
                  .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateNotYetValid,
@@ -151,9 +194,9 @@ final class LANClient {
         let (data, _) = try await request("session", dock: "full")
         return try JSONDecoder().decode(DockDetails.self, from: data)
     }
-    func snapshot(before: String? = nil, tag: String? = nil, previous: Snapshot? = nil) async throws -> (Snapshot?, String?) {
+    func snapshot(before: String? = nil, tag: String? = nil, previous: Snapshot? = nil, watching: Bool = false) async throws -> (Snapshot?, String?) {
         let wantsDelta = before == nil && tag != nil && previous != nil
-        let (data, http) = try await request("session", before: before, dock: wantsDelta ? "summary" : nil, tag: tag)
+        let (data, http) = try await request("session", before: before, dock: wantsDelta ? "summary" : nil, watching: watching, tag: tag)
         if http.statusCode == 304 { return (nil, tag) }
         let nextTag = http.value(forHTTPHeaderField: "ETag")
         if var cached = previous, http.value(forHTTPHeaderField: "X-PiLAN-Delta") == "dock" {

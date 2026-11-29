@@ -52,7 +52,17 @@ struct PairedSession: Identifiable {
     let id = UUID()
     let index: Int
     var client: LANClient
-    var snapshot: Snapshot
+    var expandedSegments: Set<String> = []
+    var snapshot: Snapshot {
+        didSet {
+            guard snapshot.id == oldValue.id else { expandedSegments.removeAll(); return }
+            guard let old = oldValue.live, old.id != snapshot.live?.id || old.time != snapshot.live?.time,
+                  expandedSegments.remove(old.id) != nil, let time = old.time else { return }
+            if let final = snapshot.messages.last(where: { $0.role == "assistant" && $0.time == time }) {
+                expandedSegments.insert(final.id)
+            }
+        }
+    }
     var etag: String?
     var alias = ""
     var unread = false
@@ -64,6 +74,12 @@ struct PairedSession: Identifiable {
     var notice = ""
     var deliverMode: DeliverMode = .steer
     var dockDetails: DockDetails?
+
+    mutating func interruptConnection() {
+        client.close()
+        if online && submitting { notice = "连接已切换，上一操作可能已送达。请核对对话后再重试。" }
+        submitting = false // Keep the draft and its pending message ID for an explicit retry.
+    }
 
     var online: Bool { disconnectReason == nil }
     var busy: Bool { online && snapshot.busy }
@@ -96,6 +112,7 @@ final class SessionStore: ObservableObject {
     @Published private(set) var activeSessionID: UUID?
     @Published private(set) var splitSessionIDs: [UUID] = []
     @Published var isDarkTheme = true
+    var watchedDock: UUID?
     private var nextIndex = 1
 
     var theme: TUITheme { TUITheme(dark: isDarkTheme) }
@@ -133,12 +150,13 @@ final class SessionStore: ObservableObject {
 
     func reconnect(_ id: UUID, quiet: Bool = false) async {
         guard let index = sessions.firstIndex(where: { $0.id == id && !$0.online && !$0.submitting }) else { return }
-        let old = sessions[index].client, client = LANClient(old.pair)
+        let client = LANClient(sessions[index].client.pair)
+        sessions[index].client.close(); sessions[index].client = client
         sessions[index].submitting = true
         if !quiet { sessions[index].manualDisconnect = false }
         do {
             let (value, tag) = try await client.snapshot(tag: sessions[index].etag)
-            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === old }) else { client.close(); return }
+            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) else { return }
             if let value {
                 let previous = sessions[currentIndex].snapshot
                 guard value.id == previous.id else { throw LANFailure("原会话已更换，请重新扫码。") }
@@ -147,30 +165,30 @@ final class SessionStore: ObservableObject {
                 }
                 sessions[currentIndex].snapshot = value
             }
-            sessions[currentIndex].etag = tag ?? sessions[currentIndex].etag; sessions[currentIndex].client = client
+            sessions[currentIndex].etag = tag ?? sessions[currentIndex].etag
             sessions[currentIndex].manualDisconnect = false; sessions[currentIndex].disconnectReason = nil; sessions[currentIndex].submitting = false
             if !quiet { sessions[currentIndex].notice = "已重新连接。" }
             syncSplitPanes()
         } catch {
             client.close()
-            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === old }) else { return }
+            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) else { return }
             sessions[currentIndex].submitting = false; sessions[currentIndex].disconnectReason = error.localizedDescription
         }
     }
 
     func suspend() {
-        for index in sessions.indices where sessions[index].online {
+        for index in sessions.indices where sessions[index].online || sessions[index].submitting {
             let pair = sessions[index].client.pair
-            sessions[index].client.close()
+            sessions[index].interruptConnection()
             sessions[index].client = LANClient(pair)
         }
     }
 
     func disconnect(_ id: UUID, reason: String = "已在手机上断开，可点重连恢复。", manual: Bool = true) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[index].interruptConnection()
         sessions[index].manualDisconnect = manual
         sessions[index].disconnectReason = reason; sessions[index].unread = false
-        sessions[index].client.close()
         syncSplitPanes()
     }
 
@@ -194,9 +212,13 @@ final class SessionStore: ObservableObject {
         try Task.checkCancellation()
         guard full.id == item.snapshot.id else { throw LANFailure("会话已更换，请重新扫码。") }
         // A poll, reconnect or re-pair can finish while the detail request is in flight.
-        guard full.dockRev == rev, let index = sessions.firstIndex(where: {
+        guard let fullRev = full.dockRev, fullRev >= rev, let index = sessions.firstIndex(where: {
             $0.id == item.id && $0.online && $0.client === item.client && $0.snapshot.dockRev == rev
         }) else { return }
+        // Measuring a narrow widget at 88 columns can reveal new counters on first open.
+        if fullRev > rev, let summary = full.dockSummary {
+            sessions[index].snapshot.dockRev = fullRev; sessions[index].snapshot.dockSummary = summary
+        }
         sessions[index].dockDetails = full
     }
 
@@ -204,6 +226,10 @@ final class SessionStore: ObservableObject {
         Binding(get: { self.sessions.first { $0.id == id }?.draft ?? "" }, set: { text in
             if let index = self.sessions.firstIndex(where: { $0.id == id }) { self.sessions[index].draft = text }
         })
+    }
+    func toggleSegment(_ segment: String, in id: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        if !sessions[index].expandedSegments.insert(segment).inserted { sessions[index].expandedSegments.remove(segment) }
     }
     func setDeliverMode(_ mode: DeliverMode, for id: UUID) {
         if let index = sessions.firstIndex(where: { $0.id == id }) { sessions[index].deliverMode = mode }
@@ -219,14 +245,14 @@ final class SessionStore: ObservableObject {
                 sessions[index].pending = (text, key)
                 try await item.client.send(text, id: key, deliverAs: item.deliverMode)
             }
-            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === item.client }) else { return }
+            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.online && $0.client === item.client }) else { return }
             if !stop {
                 if sessions[currentIndex].draft == text { sessions[currentIndex].draft = "" }
                 sessions[currentIndex].pending = nil
             }
             sessions[currentIndex].submitting = false; sessions[currentIndex].notice = stop ? "已请求停止本轮。" : "已交给电脑上的 Pi。"
         } catch {
-            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === item.client }) else { return }
+            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.online && $0.client === item.client }) else { return }
             sessions[currentIndex].submitting = false; sessions[currentIndex].notice = "\(error.localizedDescription) 可核对会话后重试。"
         }
     }
@@ -235,7 +261,7 @@ final class SessionStore: ObservableObject {
         var tag = item.etag, previous = item.snapshot
         while !Task.isCancelled {
             do {
-                let (next, newTag) = try await item.client.snapshot(tag: tag, previous: previous)
+                let (next, newTag) = try await item.client.snapshot(tag: tag, previous: previous, watching: watchedDock == item.id)
                 try Task.checkCancellation()
                 guard let index = sessions.firstIndex(where: { $0.id == item.id && $0.online && $0.client === item.client }) else { return }
                 if let next {

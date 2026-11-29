@@ -150,7 +150,7 @@ export default function (pi: ExtensionAPI) {
         try {
           const next = await startBridge(nic, {
             revision: () => JSON.stringify([ctx.sessionManager.getLeafId(), name(), ctx.model?.id, ctx.thinkingLevel, ctx.isIdle(), revision]),
-            dock: full => dock?.snapshot(full) ?? { id: ctx.sessionManager.getSessionId() },
+            dock: (full, structured, watching) => dock?.snapshot(full, structured, watching) ?? { id: ctx.sessionManager.getSessionId() },
             snapshot: before => {
               const usage = ctx.getContextUsage?.();
               return { id: ctx.sessionManager.getSessionId(), name: name(), busy: !ctx.isIdle(), host, cwd, branch,

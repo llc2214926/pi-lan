@@ -5,7 +5,6 @@ struct SessionView: View {
     @EnvironmentObject private var store: SessionStore
     @ViewState private var history: Snapshot?
     @ViewState private var loading = false
-    @ViewState private var expandedSegments: Set<String> = []
     @ViewState private var notice = ""
     @ViewState private var dockOpen = false
     @ViewState private var dockError = ""
@@ -54,7 +53,7 @@ struct SessionView: View {
     }
     private var tuiDock: some View {
         Group {
-            if history == nil, item.online, let summary = item.snapshot.dockSummary, !summary.isEmpty {
+            if history == nil, item.online, let summary = item.snapshot.dockSummary?.chips, !summary.isEmpty {
                 let rev = item.snapshot.dockRev
                 let details = item.dockDetails?.dockRev == rev ? item.dockDetails : nil
                 let blocks = details?.dockBlocks ?? item.snapshot.dockBlocks
@@ -75,7 +74,8 @@ struct SessionView: View {
                                 }
                             }
                             Text("r\(rev ?? 0) · \(dockOpen ? "收起" : "展开")").font(.system(size: 9.5, design: .monospaced)).foregroundStyle(theme.dim)
-                        }.padding(.horizontal, 10).padding(.vertical, 6).contentShape(Rectangle()).background(theme.accent.opacity(0.06))
+                        }.padding(.horizontal, 10).padding(.vertical, 2).frame(minHeight: 28)
+                            .contentShape(Rectangle()).background(theme.accent.opacity(0.06))
                     }.buttonStyle(.plain).accessibilityIdentifier("dockToggle")
                     if dockOpen {
                         ScrollView {
@@ -116,6 +116,8 @@ struct SessionView: View {
                                 }
                             }.padding(.horizontal, 10).padding(.vertical, 6)
                         }.frame(maxHeight: 224).background(theme.bgDeep)
+                            .onAppear { store.watchedDock = item.id }
+                            .onDisappear { if store.watchedDock == item.id { store.watchedDock = nil } }
                             .task(id: phase == .active ? [rev ?? -1, dockAttempt] : []) {
                                 guard phase == .active else { return }
                                 dockError = ""
@@ -137,7 +139,7 @@ struct SessionView: View {
     private var transcript: some View {
         ScrollViewReader { scroll in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     if let cursor = page.before, item.online {
                         HStack {
                             Rectangle().fill(theme.border).frame(height: 1)
@@ -154,13 +156,7 @@ struct SessionView: View {
                         if let live = page.live { message(live, streaming: true) }
                     }
                     Color.clear.frame(height: 1).id("bottom")
-                }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            }.onChange(of: item.snapshot.live) { old, next in
-                guard let old, next == nil || old.time != next?.time,
-                      expandedSegments.remove(old.id) != nil, let time = old.time else { return }
-                if let final = item.snapshot.messages.last(where: { $0.role == "assistant" && $0.time == time }) {
-                    expandedSegments.insert(final.id)
-                }
+                }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
             }.onChange(of: [page.messages.last?.id, page.live?.text, page.activeTools?.last?.id], initial: true) { _, _ in
                 if history == nil { scroll.scrollTo("bottom", anchor: .bottom) }
             }
@@ -272,9 +268,6 @@ private struct BroadcastForm: View {
 }
 
 private extension SessionView {
-    func toggleSegment(_ id: String) {
-        if expandedSegments.contains(id) { expandedSegments.remove(id) } else { expandedSegments.insert(id) }
-    }
     @ViewBuilder func message(_ line: ChatLine, streaming: Bool = false) -> some View {
         if line.role == "user" {
             VStack(alignment: .leading, spacing: 4) {
@@ -283,8 +276,8 @@ private extension SessionView {
             }.font(.callout).padding(10).frame(maxWidth: .infinity, alignment: .leading).panel(theme.userBg, theme.blue.opacity(0.25))
                 .overlay(alignment: .leading) { Rectangle().fill(theme.blue).frame(width: 3) }
         } else {
-            let expanded = expandedSegments.contains(line.id)
-            Button { toggleSegment(line.id) } label: {
+            let expanded = item.expandedSegments.contains(line.id)
+            Button { store.toggleSegment(line.id, in: item.id) } label: {
                 output(line, streaming: streaming, expanded: expanded).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("segment-\(line.id)")
                 .accessibilityValue(expanded ? "已展开" : "已折叠")
@@ -315,7 +308,7 @@ private extension SessionView {
             }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
                 .panel(theme.noticeBg, theme.accent, dashed: true)
         default:
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text(expanded ? "▾" : "▸"); Text("◆ PI")
                     if streaming { Text("STREAMING").foregroundStyle(theme.yellow) } else { timestamp(line) }
@@ -324,8 +317,9 @@ private extension SessionView {
                 Text(verbatim: line.text + (streaming ? " ▍" : ""))
                     .font(.callout).textSelection(.enabled)
                     .lineLimit(expanded ? nil : 2)
-            }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(.horizontal, 10).padding(.vertical, 6).frame(maxWidth: .infinity, alignment: .leading)
                 .panel(theme.surface, theme.border)
+                .overlay(alignment: .leading) { Rectangle().fill(theme.accent).frame(width: 3).allowsHitTesting(false) }
         }
     }
     @ViewBuilder func timestamp(_ line: ChatLine) -> some View {

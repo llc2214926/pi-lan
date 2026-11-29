@@ -48,7 +48,7 @@ struct MainView: View {
         .onChange(of: phase) { _, next in
             if next == .background { store.suspend() }
         }
-        .task(id: phase == .active ? store.liveSessions.map { ObjectIdentifier($0.client) } : []) {
+        .task(id: phase == .active ? store.liveSessions.map { ObjectIdentifier($0.client) } : nil) {
             guard phase == .active else { return }
             let autoRecover = store.offlineSessions.filter { !$0.manualDisconnect && !$0.submitting }.map(\.id)
             await withTaskGroup(of: Void.self) { group in
@@ -219,7 +219,7 @@ struct SplitView: View {
                                 if let live = item.liveMessage { Text(verbatim: live.text + " ▍").foregroundStyle(theme.yellow) }
                             }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
                         }.frame(maxHeight: .infinity)
-                        if let summary = item.snapshot.dockSummary, !summary.isEmpty {
+                        if let summary = item.snapshot.dockSummary?.chips, !summary.isEmpty {
                             Text("▾ " + summary.map(\.text).joined(separator: " · "))
                                 .font(.system(size: 10, design: .monospaced)).foregroundStyle(theme.muted)
                                 .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 3)
