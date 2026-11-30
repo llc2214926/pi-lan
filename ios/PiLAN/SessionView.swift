@@ -12,7 +12,7 @@ struct SessionView: View {
     @Environment(\.scenePhase) private var phase
     @ViewState private var collapsedBlocks: Set<String> = []
     @FocusState private var draftFocused: Bool
-    @ViewState private var showPrompts = false
+    @ScaledMetric(relativeTo: .subheadline) private var actionHeight = Chip.defaultHeight
     @ViewState private var showBroadcast = false
 
     private var theme: TUITheme { store.theme }
@@ -48,8 +48,7 @@ struct SessionView: View {
                 Text(notice.isEmpty ? item.notice : notice).font(.caption).foregroundStyle(theme.muted).padding(.horizontal)
             }
             if history == nil { composer }
-        }.sheet(isPresented: $showPrompts) { promptsSheet }
-            .sheet(isPresented: $showBroadcast) { BroadcastForm(store: store) { notice = $0; showBroadcast = false } }
+        }.sheet(isPresented: $showBroadcast) { BroadcastForm(store: store) { notice = $0; showBroadcast = false } }
     }
     private var tuiDock: some View {
         Group {
@@ -192,32 +191,23 @@ struct SessionView: View {
                         }.disabled(!item.draft.isEmpty && commandQuery(item.draft) == nil)
                             .keepsDraftFocus().accessibilityIdentifier("slashSuggestions")
                     }
-                    Chip("/ 快捷指令", theme.muted) { showPrompts = true }
-                    Chip("继续", theme.muted) { insert("继续") }
+                    Chip("继续", theme.muted) { draft.wrappedValue = item.draft.isEmpty ? "继续" : "\(item.draft) 继续" }
                 }
             }
             HStack(alignment: .bottom, spacing: 7) {
-                Group {
-                    Text("›").font(.headline.monospaced()).foregroundStyle(theme.accent)
+                HStack(alignment: .center, spacing: 7) {
+                    Image(systemName: "chevron.right").font(.caption.weight(.bold))
+                        .foregroundStyle(theme.accent).accessibilityHidden(true)
                     TextField("发给 \(item.name)…", text: draft, axis: .vertical)
                         .lineLimit(1...5).focused($draftFocused).disabled(!item.online).accessibilityIdentifier("draft")
+                }.padding(.vertical, 8)
+                HStack(spacing: 7) {
                     if item.busy {
-                        Chip("■ 停止", theme.red) { submit(stop: true) }.disabled(item.submitting)
+                        Chip("■ 停止", theme.red, height: actionHeight) { submit(stop: true) }.disabled(item.submitting)
                             .accessibilityLabel("停止本轮").accessibilityIdentifier("abort")
                     }
-                }.padding(.vertical, 8)
-                Group {
-                    if modelQuery(item.draft) != nil {
-                        Button("取消") { draft.wrappedValue = "" }.buttonStyle(.bordered)
-                            .disabled(item.submitting).keepsDraftFocus()
-                            .accessibilityLabel("取消选择模型").accessibilityIdentifier("cancelModel")
-                    } else {
-                        Button("发送") { submit(stop: false) }.buttonStyle(.borderedProminent)
-                            .disabled(!item.online || item.submitting
-                                      || item.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            .accessibilityIdentifier("send")
-                    }
-                }.font(.footnote.weight(.semibold)).controlSize(.mini).padding(.bottom, 6)
+                    draftAction
+                }.padding(.vertical, 4)
             }.padding(.horizontal, 8).panel(theme.bg, theme.borderStrong)
                 .overlay(alignment: .top) {
                     commandPopup.alignmentGuide(.top) { $0[.bottom] + 3 }
@@ -228,6 +218,23 @@ struct SessionView: View {
                 do { try await store.refreshCommands(item) }
                 catch { if !Task.isCancelled { notice = "暂时无法读取命令建议，可重新输入 / 重试。" } }
             }
+    }
+
+    @ViewBuilder private var draftAction: some View {
+        let choosing = modelQuery(item.draft) != nil
+        let empty = item.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let disabled = item.submitting || (!choosing && (!item.online || empty))
+        let button = Button {
+            if choosing { draft.wrappedValue = "" } else { submit(stop: false) }
+        } label: {
+            Text(choosing ? "取消" : "发送").font(.subheadline.weight(.semibold)).lineLimit(1)
+                .padding(.horizontal, 8).frame(minWidth: 72, minHeight: actionHeight)
+                .foregroundStyle(choosing ? theme.accent : theme.bg)
+                .panel(choosing ? theme.accentDim : theme.accent, theme.accent).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(disabled).opacity(disabled ? 0.45 : 1)
+        if choosing {
+            button.keepsDraftFocus().accessibilityLabel("取消选择模型").accessibilityIdentifier("cancelModel")
+        } else { button.accessibilityIdentifier("send") }
     }
 
     private struct CatalogRequest: Equatable { let client: ObjectIdentifier; let revision: Int? }
@@ -269,17 +276,6 @@ struct SessionView: View {
     private func submit(stop: Bool) {
         notice = ""; draftFocused = false
         Task { await store.submit(item.id, stop: stop) }
-    }
-    private func insert(_ text: String) { draft.wrappedValue = item.draft.isEmpty ? text : "\(item.draft) \(text)" }
-    private var promptsSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack { Text("[/] 快捷指令").bold(); Spacer(); Chip("关闭", theme.muted) { showPrompts = false } }
-            ForEach([("继续当前任务", "继续"), ("汇报改动与结果", "汇报改动和运行结果"), ("停下等待确认", "先停下修改等我确认")], id: \.0) { title, text in
-                Button { insert(text); showPrompts = false } label: {
-                    HStack { Text(title); Spacer(); Text("填入 ›").foregroundStyle(theme.accent) }.padding(10).panel(theme.bg, theme.border)
-                }.buttonStyle(.plain)
-            }
-        }.padding().font(.callout.monospaced()).presentationDetents([.medium]).presentationBackground(theme.surface)
     }
 }
 

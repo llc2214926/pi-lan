@@ -310,17 +310,21 @@ struct SplitView: View {
 }
 
 struct Chip: View {
+    static let defaultHeight: CGFloat = 30
+    let height: CGFloat
     let title: String
     let color: Color
     let dashed: Bool
     let action: () -> Void
-    init(_ title: String, _ color: Color, dashed: Bool = false, action: @escaping () -> Void) {
+    init(_ title: String, _ color: Color, dashed: Bool = false,
+         height: CGFloat = Chip.defaultHeight, action: @escaping () -> Void) {
+        self.height = height
         self.title = title; self.color = color; self.dashed = dashed; self.action = action
     }
     var body: some View {
         Button(action: action) {
             Text(title).font(.system(size: 11, weight: .semibold, design: .monospaced)).lineLimit(1)
-                .padding(.horizontal, 8).frame(minHeight: 30).foregroundStyle(color)
+                .padding(.horizontal, 8).frame(minHeight: height).foregroundStyle(color)
                 .panel(color.opacity(0.09), color.opacity(0.6), dashed: dashed)
         }.buttonStyle(.plain)
     }
