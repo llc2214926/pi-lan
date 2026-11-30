@@ -1,11 +1,10 @@
 import { basename } from "node:path";
 import { homedir, hostname } from "node:os";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { VERSION, type ExtensionAPI, type ExtensionContext, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth } from "@earendil-works/pi-tui";
 import { interfaces, RequestError, startBridge, type Line } from "./bridge.ts";
 import { observeDock } from "./dock.ts";
-import { renderQrHalfBlocks } from "./qr.ts";
+import { showPairing } from "./pairing.ts";
 
 type Message = MessageEndEvent["message"];
 type Block = { type: string; text?: string };
@@ -61,46 +60,6 @@ function page(ctx: ExtensionContext, before: string | null) {
 function gitBranch(cwd: string) {
   try { return execFileSync("git", ["symbolic-ref", "--short", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 750 }).trim(); }
   catch { return undefined; } // A shared session need not be in a Git checkout.
-}
-
-async function showPairing(ctx: ExtensionContext, link: string, signal: AbortSignal) {
-  if (ctx.mode !== "tui") {
-    ctx.ui.notify(`将完整链接粘贴到 Pi LAN。持有者可以读写本会话，请勿转发。\n${link}`, "info");
-    return;
-  }
-  const qr = renderQrHalfBlocks(link);
-  await ctx.ui.custom<void>((tui, theme, keys, done) => {
-    let hint = "⌖ 用 Pi LAN 扫码 · C 复制链接 · Esc 隐藏";
-    const close = () => done();
-    if (signal.aborted) close();
-    else signal.addEventListener("abort", close, { once: true });
-    return {
-      render(width) {
-        const rows = tui.terminal.rows;
-        const info = theme.fg("accent", truncateToWidth(hint, width));
-        if (width >= qr.width && rows >= qr.lines.length) {
-          const pad = " ".repeat(Math.floor((width - qr.width) / 2));
-          const image = qr.lines.map(row => `${pad}${row}`);
-          if (rows > image.length) image.push(info);
-          if (rows > image.length && width >= link.length) image.push(link);
-          return image;
-        }
-        // A cropped QR cannot be scanned. Keep copy/paste usable in short or narrow panes.
-        const chunk = Math.max(1, width);
-        return [info, ...Array.from({ length: Math.ceil(link.length / chunk) }, (_, i) => link.slice(i * chunk, (i + 1) * chunk))];
-      },
-      handleInput(data) {
-        if (keys.matches(data, "tui.select.cancel")) close();
-        if (data.toLowerCase() === "c") {
-          const copy = spawnSync("pbcopy", [], { input: link, stdio: ["pipe", "ignore", "ignore"], timeout: 1500 });
-          hint = copy.status === 0 ? "已复制配对链接 · 请勿转发 · Esc 隐藏" : "复制失败，请选中链接复制或扩大终端扫码";
-          tui.requestRender();
-        }
-      },
-      dispose() { signal.removeEventListener("abort", close); },
-      invalidate() {},
-    };
-  }, { overlay: true, overlayOptions: { anchor: "center", width: link.length } });
 }
 
 export default function (pi: ExtensionAPI) {

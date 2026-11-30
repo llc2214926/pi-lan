@@ -44,7 +44,7 @@ function remainder(data: Uint8Array, degree: number): Uint8Array {
 }
 
 /** Byte-mode QR, ECC-L, mask 0; versions 1–6 cover pilan pairing URLs. */
-export function renderQrHalfBlocks(value: string): { width: number; lines: string[] } {
+export function encodeQr(value: string): Int8Array[] {
   const bytes = Buffer.from(value, "utf8");
   const version = DATA_CAPACITY.findIndex((capacity, i) => i > 0 && bytes.length <= capacity);
   if (version < 1) throw new Error("配对链接超出二维码容量");
@@ -150,18 +150,48 @@ export function renderQrHalfBlocks(value: string): { width: number; lines: strin
   set(size - 8, 8, 1);
 
   if (matrix.some(row => row.some(cell => cell < 0))) throw new Error("二维码矩阵未完整填充");
-  const quiet = 4;
-  const width = size + quiet * 2;
-  const darkAt = (row: number, col: number) => row >= quiet && row < size + quiet && col >= quiet && col < size + quiet && matrix[row - quiet][col - quiet] === 1;
+  return matrix;
+}
+
+const QUADRANTS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█";
+// Unicode's sextant range is in bitmap order, omitting four existing block characters.
+const SEXTANTS = Array.from({ length: 64 }, (_, mask) => {
+  if (mask === 0) return " ";
+  if (mask === 21) return "▌";
+  if (mask === 42) return "▐";
+  if (mask === 63) return "█";
+  return String.fromCodePoint(0x1fb00 + mask - 1 - Number(mask > 21) - Number(mask > 42));
+});
+
+export function renderTerminalQr(matrix: readonly Int8Array[], cellAspect: number, compact: boolean) {
+  const quiet = 4, side = matrix.length + 2 * quiet;
+  const aspect = cellAspect >= 0.5 && cellAspect <= 4 ? cellAspect : 2; // cell height / width in pixels
+  // Sparse doubled columns break the finders. Use a finer module pitch when the compact grid undersamples.
+  const compactPitch = 2 * aspect / 3;
+  const bands = compact && (Math.abs(compactPitch - 1) < 0.08 || compactPitch >= 1.5) ? 3 : 2;
+  const glyphs = bands === 3 ? SEXTANTS : QUADRANTS;
+  // Fit a physical square on the subcell grid. Never sample fewer than one dot per module on either axis.
+  const height = Math.ceil(Math.max(side / bands, side / (2 * aspect)));
+  const width = Math.max(Math.ceil(side / 2), Math.round(height * aspect));
+  const sampleAxis = (dots: number) => {
+    const pitch = dots / side, whole = Math.floor(pitch);
+    // With a nearly integral pitch, put the spare dots in the quiet zone, not through a finder pattern.
+    const step = pitch - whole < 0.1 ? whole : pitch;
+    const pad = step === pitch ? 0 : Math.floor((dots - step * side) / 2);
+    return Array.from({ length: dots }, (_, i) => Math.floor((i + 0.5 - pad) / step) - quiet);
+  };
+  const cols = sampleAxis(width * 2), rows = sampleAxis(height * bands);
   const lines: string[] = [];
-  for (let row = 0; row < width; row += 2) {
-    let line = "\x1b[48;2;255;255;255m\x1b[38;2;0;0;0m";
-    for (let col = 0; col < width; col++) {
-      const top = darkAt(row, col);
-      const bottom = row + 1 < width && darkAt(row + 1, col);
-      line += [" ", "▀", "▄", "█"][Number(top) + 2 * Number(bottom)];
+  for (let y = 0; y < height; y++) {
+    let line = "";
+    for (let x = 0; x < width; x++) {
+      let mask = 0;
+      for (let dy = 0; dy < bands; dy++) for (let dx = 0; dx < 2; dx++) {
+        if (matrix[rows[y * bands + dy]]?.[cols[x * 2 + dx]] === 1) mask |= 1 << (dy * 2 + dx);
+      }
+      line += glyphs[mask];
     }
-    lines.push(`${line}\x1b[0m`);
+    lines.push(line);
   }
   return { width, lines };
 }
