@@ -77,6 +77,8 @@ struct Snapshot: Decodable {
     var modelPicker: ModelPickerState?
     var commandsRev: Int?
     var commandMenu: CommandMenu?
+    var questionnairesRev: Int?
+    var questionnaires: [Questionnaire]?
     var dockRev: Int?
     var dockSummary: DockSummary?
     var dockBlocks: [DockBlock]?
@@ -156,7 +158,10 @@ final class LANClient {
         outgoing.httpMethod = method; outgoing.httpBody = body
         outgoing.setValue("Bearer \(pair.token)", forHTTPHeaderField: "Authorization")
         outgoing.setValue(tag, forHTTPHeaderField: "If-None-Match")
-        if path == "session", before == nil { outgoing.setValue(watching ? "2-open" : "2", forHTTPHeaderField: "X-PiLAN-Dock") }
+        if path == "session", before == nil {
+            outgoing.setValue(watching ? "2-open" : "2", forHTTPHeaderField: "X-PiLAN-Dock")
+            if commands == nil && dock != "full" { outgoing.setValue("1", forHTTPHeaderField: "X-PiLAN-Questions") }
+        }
         if body != nil { outgoing.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         // data(for:) creates its task asynchronously. Never invalidate the session in that gap.
         try Task.checkCancellation()
@@ -206,6 +211,9 @@ final class LANClient {
         case 422 where path == "model":
             let reason = try? JSONDecoder().decode([String: String].self, from: data)
             throw LANFailure(reason?["error"] ?? "模型不可用，请刷新列表。")
+        case 400...429 where path == "question-answer":
+            let reason = try? JSONDecoder().decode([String: String].self, from: data)
+            throw LANFailure(reason?["error"] ?? "问卷答案未被接受，请检查后重试。")
         case 409: throw LANFailure("电脑已切换分支，请返回最新消息。")
         case 413: throw LANFailure("消息太长，请分开发送（每条最多 32 KiB）。")
         default: throw LANFailure("电脑拒绝了请求（HTTP \(status)）。")
@@ -220,6 +228,16 @@ final class LANClient {
     func selectModel(_ model: ModelItem, for sessionID: String) async throws {
         let body = try JSONEncoder().encode(["sessionId": sessionID, "provider": model.provider, "id": model.id])
         _ = try await request("model", method: "POST", body: body)
+    }
+    func answerQuestion(_ questionnaire: Questionnaire, requestID: String, answers: [QuestionAnswerEntry], sessionID: String) async throws -> QuestionReceipt {
+        let body = try JSONEncoder().encode(QuestionAnswerRequest(sessionId: sessionID, toolCallId: questionnaire.toolCallId,
+                                                                  requestId: requestID, answers: answers))
+        let (data, _) = try await request("question-answer", method: "POST", body: body)
+        return try JSONDecoder().decode(QuestionReceipt.self, from: data)
+    }
+    func questionReceipt(_ requestID: String) async throws -> QuestionReceipt {
+        let (data, _) = try await request("question-answer/\(requestID)")
+        return try JSONDecoder().decode(QuestionReceipt.self, from: data)
     }
     func commandDirectory() async throws -> CommandDirectory {
         let (data, _) = try await request("session", commands: "full")

@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIPv4, Socket } from "node:net";
 import type { CommandSnapshot } from "./commands.ts";
 import type { DockFields } from "./dock.ts";
+import { QuestionFault, type QuestionAnswer, type QuestionReceipt, type QuestionSnapshot } from "./questions.ts";
 import { networkInterfaces } from "node:os";
 import { finished } from "node:stream/promises";
 
@@ -33,6 +34,7 @@ export type Snapshot = DockFields & Partial<Pick<CommandSnapshot, "commandsRev" 
   id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null;
   nativeInput?: boolean; modelPicker?: { current?: ModelItem };
   host?: string; cwd?: string; branch?: string; model?: string; tokens?: number; percent?: number; activeTools?: Line[];
+  questionnairesRev?: number; questionnaires?: QuestionSnapshot["questionnaires"];
 };
 
 export type DeliverMode = "steer" | "followUp";
@@ -47,6 +49,9 @@ type Actions = {
   commands?(): ({ id: string } & CommandSnapshot) | undefined;
   models(): { id: string; models: ModelItem[] };
   selectModel(sessionId: string, provider: string, id: string): Promise<void>;
+  questions?(): { id: string } & QuestionSnapshot;
+  answerQuestion?(sessionId: string, toolCallId: string, requestId: string, answers: QuestionAnswer[]): Promise<QuestionReceipt>;
+  questionReceipt?(requestId: string): QuestionReceipt;
   input(input: NativeInput): PreparedInput;
   message(text: string, deliverAs?: DeliverMode): void;
   abort(): void;
@@ -114,8 +119,10 @@ export async function startBridge(nic: Interface, actions: Actions) {
         }
         const menu = commands && { commandsRev: commands.commandsRev, commandMenu: commands.commandMenu };
         const format = req.headers["x-pilan-dock"], structured = format === "2" || format === "2-open";
+        const questionState = before === null && !fullDock && req.headers["x-pilan-questions"] === "1" ? actions.questions?.() : undefined;
         const dock = before === null ? actions.dock?.(fullDock, structured, format === "2-open") : undefined;
-        const version = [before, fullDock, structured, fullDock && dock ? dock.id : actions.revision(), menu];
+        const version = [before, fullDock, structured, fullDock && dock ? dock.id : actions.revision(), menu,
+          ...(questionState ? [questionState.revision] : [])];
         const base = createHash("sha256").update(JSON.stringify(version)).digest("base64url");
         const tag = `"${base}.${dock?.dockRev ?? 0}"`, previous = req.headers["if-none-match"];
         res.setHeader("ETag", tag);
@@ -126,10 +133,34 @@ export async function startBridge(nic: Interface, actions: Actions) {
           return reply(res, 200, dock);
         }
         if (fullDock && dock) return reply(res, 200, dock);
-        const snapshot = { ...actions.snapshot(before), ...dock, ...menu };
+        const snapshot = { ...actions.snapshot(before), ...dock, ...menu,
+          ...(questionState ? { questionnairesRev: questionState.revision, questionnaires: questionState.questionnaires } : {}) };
+        if (questionState && snapshot.id !== questionState.id) throw new RequestError(409, "会话已更换，请重新扫码");
         // A new pairing is an unconditional latest-page read, not another phone's background poll.
         if (before === null && !fullDock && !req.headers["if-none-match"]) actions.onPair?.();
         return reply(res, 200, snapshot);
+      }
+      const receiptPath = /^\/v1\/question-answer\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i.exec(url.pathname);
+      if (req.method === "GET" && receiptPath) {
+        if (url.search) throw new RequestError(400, "回执请求无效");
+        if (closed) return reply(res, 410);
+        const receipt = actions.questionReceipt?.(receiptPath[1]!.toLowerCase());
+        if (!receipt) return reply(res, 404, { error: "问卷回执不可用" });
+        return reply(res, 200, receipt);
+      }
+      if (req.method === "POST" && url.pathname === "/v1/question-answer") {
+        const body = await jsonBody(req);
+        if (closed) return reply(res, 410);
+        if (Object.keys(body).some(key => !["sessionId", "toolCallId", "requestId", "answers"].includes(key)) ||
+            typeof body.sessionId !== "string" || !body.sessionId || typeof body.toolCallId !== "string" || !body.toolCallId ||
+            body.toolCallId.length > 200 || typeof body.requestId !== "string" ||
+            !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(body.requestId) || !Array.isArray(body.answers)) {
+          throw new RequestError(400, "问卷答案请求无效");
+        }
+        const submit = actions.answerQuestion;
+        if (!submit) return reply(res, 404, { error: "此扩展不支持问卷回答" });
+        const receipt = await submit(body.sessionId, body.toolCallId, body.requestId.toLowerCase(), body.answers as QuestionAnswer[]);
+        return reply(res, 200, receipt);
       }
       if (req.method === "GET" && url.pathname === "/v1/models") return reply(res, 200, actions.models());
       if (req.method === "POST" && url.pathname === "/v1/model") {
@@ -169,7 +200,8 @@ export async function startBridge(nic: Interface, actions: Actions) {
       return reply(res, 404, { error: "没有这个操作" });
     } catch (e) {
       if (res.headersSent) { if (!closed) console.error("[pi-lan] Pi 提交失败：", e); }
-      else if (!res.destroyed) reply(res, e instanceof RequestError ? e.status : 500, { error: e instanceof RequestError ? e.message : "会话操作失败" });
+      else if (!res.destroyed) reply(res, e instanceof RequestError || e instanceof QuestionFault ? e.status : 500,
+        { error: e instanceof RequestError || e instanceof QuestionFault ? e.message : "会话操作失败" });
     }
   });
   server.maxConnections = 24;

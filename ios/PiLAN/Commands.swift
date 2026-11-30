@@ -15,6 +15,38 @@ struct ModelItem: Decodable, Hashable {
 struct ModelDirectory: Decodable { let id: String; let models: [ModelItem] }
 struct ModelPickerState: Decodable { let current: ModelItem? }
 
+struct QuestionOption: Decodable, Identifiable, Equatable, Hashable {
+    let label, description: String
+    let hasPreview: Bool
+    var id: String { label }
+}
+struct Question: Decodable, Identifiable, Equatable, Hashable {
+    let header, question: String
+    let multiSelect: Bool
+    let options: [QuestionOption]
+    var id: String { question }
+}
+struct Questionnaire: Decodable, Identifiable, Equatable, Hashable {
+    let toolCallId: String
+    let questions: [Question]
+    let readOnlyReason: String?
+    var id: String { toolCallId }
+}
+struct QuestionAnswerEntry: Encodable {
+    let questionIndex: Int
+    let optionIndexes: [Int]?
+    let text: String?
+}
+struct QuestionReceipt: Decodable {
+    let requestId: String
+    let status: String
+    let code: String?
+}
+struct QuestionAnswerRequest: Encodable {
+    let sessionId, toolCallId, requestId: String
+    let answers: [QuestionAnswerEntry]
+}
+
 enum InputKind: String, Decodable { case command, message }
 struct InputReceipt: Decodable { let kind: InputKind }
 

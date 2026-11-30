@@ -31,6 +31,7 @@ struct SessionView: View {
                 Text(reason).font(.caption).foregroundStyle(theme.red).padding(6).frame(maxWidth: .infinity).background(theme.redBg)
             }
             transcript
+            if history == nil && !item.visibleQuestionnaires.isEmpty { questionnairePanel }
             tuiDock.id(ObjectIdentifier(item.client))
             HStack(spacing: 7) {
                 Text(history != nil ? "历史消息" : status).accessibilityIdentifier("status")
@@ -161,6 +162,29 @@ struct SessionView: View {
             }
         }
     }
+    private var questionnairePanel: some View {
+        VStack(spacing: 6) {
+            if item.visibleQuestionnaires.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(item.visibleQuestionnaires) { questionnaire in
+                            let selected = item.selectedQuestionnaireID == questionnaire.id
+                            Button { store.selectQuestionnaire(questionnaire.id, for: item.id) } label: {
+                                Text(questionnaire.headerLabel).font(.caption.monospaced()).lineLimit(1)
+                                    .padding(.horizontal, 9).frame(minHeight: 36)
+                                    .foregroundStyle(selected ? theme.accent : theme.muted)
+                                    .background(selected ? theme.accentDim : theme.surface2)
+                            }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }.padding(.horizontal, 12)
+                }
+            }
+            if let questionnaire = item.selectedQuestionnaire {
+                QuestionnaireCard(item: item, questionnaire: questionnaire, store: store, theme: theme)
+            }
+        }.frame(maxHeight: 370).background(theme.surface)
+    }
+
     @MainActor private func load(_ cursor: String) async {
         guard !loading else { return }; loading = true
         defer { loading = false }
@@ -276,6 +300,185 @@ struct SessionView: View {
     private func submit(stop: Bool, picked: String? = nil) {
         notice = ""; draftFocused = false
         Task { await store.submit(item.id, stop: stop, picked: picked) }
+    }
+}
+
+private extension Questionnaire {
+    var headerLabel: String { questions.first?.header ?? "问卷" }
+}
+
+private struct QuestionnaireCard: View {
+    let item: PairedSession
+    let questionnaire: Questionnaire
+    @ObservedObject var store: SessionStore
+    let theme: TUITheme
+
+    private var active: Bool { item.snapshot.questionnaires?.contains(where: { $0.id == questionnaire.id }) == true }
+    private var submission: QuestionSubmission? {
+        let attempts = item.questionSubmissions[questionnaire.id] ?? []
+        return attempts.last(where: { $0.status == .accepted }) ?? attempts.last
+    }
+    private var status: QuestionSubmissionStatus? { submission?.status }
+    private var page: Int { min(store.questionPage(for: item.id, questionnaire: questionnaire.id), max(0, questionnaire.questions.count - 1)) }
+    private var question: Question? { questionnaire.questions.indices.contains(page) ? questionnaire.questions[page] : nil }
+    private var draft: QuestionDraft { store.questionDraft(for: item.id, questionnaire: questionnaire.id, index: page) }
+    private var canEdit: Bool {
+        active && item.online && questionnaire.readOnlyReason == nil && submission?.code != "unsupported_host" &&
+            status != .pending && status != .accepted && status != .closed
+    }
+    private var complete: Bool {
+        questionnaire.questions.indices.allSatisfy { index in
+            let answer = store.questionDraft(for: item.id, questionnaire: questionnaire.id, index: index)
+            return !answer.optionIndexes.isEmpty || answer.customSelected && !answer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Image(systemName: "questionmark.circle").foregroundStyle(theme.accent).accessibilityHidden(true)
+                Text(question?.header ?? questionnaire.headerLabel).font(.subheadline.weight(.semibold))
+                Spacer()
+                if !questionnaire.questions.isEmpty { Text("\(page + 1) / \(questionnaire.questions.count)").font(.caption.monospaced()).foregroundStyle(theme.muted) }
+            }
+            if let reason = questionnaire.readOnlyReason {
+                Text(reason).font(.caption).foregroundStyle(theme.yellow)
+            }
+            if !item.online {
+                Text("连接中断，问卷仅可查看。重连后先核对结果，不会自动重发。").font(.caption).foregroundStyle(theme.yellow)
+            }
+            switch status {
+            case .accepted:
+                Text("已提交 · \(submission?.summary ?? "")").font(.caption).foregroundStyle(theme.green).accessibilityLabel("已提交，\(submission?.summary ?? "")")
+            case .closed:
+                Text("问卷已结束").font(.caption).foregroundStyle(theme.muted)
+            case .pending:
+                HStack {
+                    Text("正在提交…").font(.caption).foregroundStyle(theme.yellow)
+                    Spacer()
+                    if submission?.receiptChecked == true {
+                        Button("查询结果") { Task { await store.refreshQuestionReceipt(for: item.id, questionnaire: questionnaire.id) } }
+                            .disabled(!item.online).frame(minHeight: 44)
+                    }
+                }
+            case .unknown:
+                HStack {
+                    Text(active ? (submission?.receiptChecked == true ? "结果未知" : "未确认是否送达") : "问卷已结束，答复结果未确认")
+                        .font(.caption).foregroundStyle(theme.yellow)
+                    Spacer()
+                    Button(active ? (submission?.receiptChecked == true ? "再查回执" : "查询结果") : "查询回执") {
+                        Task { await store.refreshQuestionReceipt(for: item.id, questionnaire: questionnaire.id) }
+                    }.disabled(!item.online).frame(minHeight: 44)
+                }
+            case .rejected:
+                Text(receiptMessage(submission?.code)).font(.caption).foregroundStyle(theme.red)
+            case nil: EmptyView()
+            }
+            if let question, canEdit {
+                Text(verbatim: question.question).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                VStack(spacing: 0) {
+                    ForEach(Array(question.options.enumerated()), id: \.offset) { index, option in
+                        optionRow(option, index: index, selected: draft.optionIndexes.contains(index))
+                        if index < question.options.count - 1 { Divider().overlay(theme.border).padding(.leading, 38) }
+                    }
+                    Button { chooseCustom(question) } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: draft.customSelected ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(draft.customSelected ? theme.accent : theme.muted).frame(width: 22)
+                            Text("自定义回答").frame(maxWidth: .infinity, alignment: .leading)
+                        }.padding(.horizontal, 8).frame(minHeight: 44).contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel("自定义回答")
+                        .accessibilityAddTraits(draft.customSelected ? .isSelected : [])
+                    if draft.customSelected {
+                        TextField("填写回答", text: customTextBinding, axis: .vertical)
+                            .lineLimit(2...5).padding(9).background(theme.bg).accessibilityLabel("自定义回答内容")
+                            .keepsDraftFocus()
+                    }
+                }.background(theme.surface2.opacity(0.55))
+                HStack(spacing: 8) {
+                    Button("‹ 上题") { store.setQuestionPage(max(0, page - 1), for: item.id, questionnaire: questionnaire.id) }
+                        .disabled(page == 0).frame(minHeight: 44)
+                    Spacer()
+                    if page + 1 < questionnaire.questions.count {
+                        Button("下一题 ›") { store.setQuestionPage(page + 1, for: item.id, questionnaire: questionnaire.id) }
+                            .frame(minHeight: 44)
+                    } else {
+                        Button { Task { await store.submitQuestion(questionnaire.id, for: item.id) } } label: {
+                            Label(status == .unknown && submission?.receiptChecked == true ? "使用新请求重试" : "提交选择", systemImage: "arrow.up.circle.fill")
+                                .frame(minHeight: 44).padding(.horizontal, 10).foregroundStyle(theme.bg).background(theme.accent)
+                        }.buttonStyle(.plain).disabled(!complete || !item.online || status == .unknown && submission?.receiptChecked != true)
+                            .accessibilityIdentifier("submitQuestion-\(item.index)")
+                    }
+                }.font(.subheadline.weight(.semibold))
+                if questionnaire.questions.count > 1 {
+                    Text(complete ? "所有题目已完成" : "请完成所有题目后提交").font(.caption).foregroundStyle(theme.muted)
+                }
+            } else if let question, active || questionnaire.readOnlyReason != nil {
+                Text(verbatim: question.question).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(Array(question.options.enumerated()), id: \.offset) { _, option in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: option.label).fontWeight(.semibold)
+                        Text(verbatim: option.description).font(.caption).foregroundStyle(theme.muted)
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(8).panel(theme.surface2, theme.border)
+                }
+            }
+        }.font(.system(.body, design: .monospaced)).padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading).panel(theme.bgDeep, theme.borderStrong)
+            .task(id: status == .unknown ? submission?.requestID : nil) {
+                guard status == .unknown, item.online else { return }
+                await store.refreshQuestionReceipt(for: item.id, questionnaire: questionnaire.id)
+            }
+    }
+
+    private var customTextBinding: Binding<String> {
+        Binding(get: { draft.text }, set: { value in
+            var next = draft; next.text = value
+            store.setQuestionDraft(next, for: item.id, questionnaire: questionnaire.id, index: page)
+        })
+    }
+
+    private func chooseCustom(_ question: Question) {
+        var next = draft
+        next.customSelected.toggle()
+        if !question.multiSelect { next.optionIndexes.removeAll() }
+        store.setQuestionDraft(next, for: item.id, questionnaire: questionnaire.id, index: page)
+    }
+
+    private func optionRow(_ option: QuestionOption, index: Int, selected: Bool) -> some View {
+        Button {
+            var next = draft
+            if question?.multiSelect == true {
+                if !next.optionIndexes.insert(index).inserted { next.optionIndexes.remove(index) }
+            } else {
+                next.optionIndexes = [index]; next.customSelected = false
+            }
+            store.setQuestionDraft(next, for: item.id, questionnaire: questionnaire.id, index: page)
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: question?.multiSelect == true
+                      ? (selected ? "checkmark.square.fill" : "square")
+                      : (selected ? "checkmark.circle.fill" : "circle"))
+                    .foregroundStyle(selected ? theme.accent : theme.muted).frame(width: 22).padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(verbatim: option.label).font(.subheadline.weight(.semibold))
+                    Text(verbatim: option.description).font(.caption).foregroundStyle(theme.muted).fixedSize(horizontal: false, vertical: true)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }.padding(8).frame(minHeight: 48).contentShape(Rectangle())
+                .background(selected ? theme.accentDim : .clear)
+        }.buttonStyle(.plain).accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(option.label). \(option.description)")
+            .accessibilityValue(selected ? "已选择" : "未选择")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func receiptMessage(_ code: String?) -> String {
+        switch code {
+        case "invalid_answer", "invalid_payload": "答案未被接受，修改后可重新提交。"
+        case "unsupported_host": "此运行环境不支持远程回答，请在电脑处理。"
+        default: "答案未被接受，请刷新问卷后重试。"
+        }
     }
 }
 

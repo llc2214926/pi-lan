@@ -6,6 +6,7 @@ import { interfaces, RequestError, startBridge, type Line, type ModelItem } from
 import { observeCommands, prepareInput } from "./commands.ts";
 import { observeDock } from "./dock.ts";
 import { showPairing } from "./pairing.ts";
+import { QuestionRegistry, questionEvents, verifiedQuestionTool } from "./questions.ts";
 
 type Message = MessageEndEvent["message"];
 type Block = { type: string; text?: string };
@@ -78,6 +79,10 @@ export default function (pi: ExtensionAPI) {
     throw new Error("pi-lan requires Pi >=1.7.0 (stable)");
   }
   let share: Awaited<ReturnType<typeof startBridge>> | undefined;
+  const questions = new QuestionRegistry("", (channel, payload) => pi.events.emit(channel, payload));
+  pi.events.on(questionEvents.prompt, payload => questions.prompt(payload));
+  pi.events.on(questionEvents.blocked, payload => questions.blocked(payload));
+  pi.events.on(questionEvents.result, payload => questions.result(payload));
   let live: Message | undefined;
   const activeTools = new Map<string, Line>();
   let commands: ReturnType<typeof observeCommands> | undefined;
@@ -87,17 +92,21 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_e, ctx) => {
     commands?.dispose();
     commands = ctx.mode === "tui" ? observeCommands(ctx.ui) : undefined;
+    questions.setSession(ctx.sessionManager.getSessionId());
     dock?.dispose();
     dock = ctx.mode === "tui" ? observeDock(ctx.ui, ctx.sessionManager.getSessionId()) : undefined;
   });
   pi.on("message_update", e => { if (share) { live = e.message; revision++; } });
   pi.on("message_end", e => { if (e.message.role === "assistant") { live = undefined; revision++; } });
-  pi.on("tool_execution_start", e => {
+  pi.on("tool_execution_start", (e, ctx) => {
+    if (!e.parentToolCallId && e.toolName === "ask_user_question") {
+      questions.startTool(e.toolCallId, e.toolName, verifiedQuestionTool(pi.getAllTools()), ctx.mode === "tui");
+    }
     if (!share || e.parentToolCallId) return;
     activeTools.set(e.toolCallId, { id: e.toolCallId, role: "tool", tool: e.toolName, state: "running", text: `${e.toolName} · 运行中` });
     revision++;
   });
-  pi.on("tool_execution_end", e => { if (activeTools.delete(e.toolCallId)) revision++; });
+  pi.on("tool_execution_end", e => { questions.endTool(e.toolCallId); if (activeTools.delete(e.toolCallId)) revision++; });
   pi.on("agent_end", () => { live = undefined; activeTools.clear(); revision++; });
 
   function close() {
@@ -105,7 +114,7 @@ export default function (pi: ExtensionAPI) {
     share?.close(); share = undefined; live = undefined; paired = false; activeTools.clear();
     dialog?.abort(); dialog = undefined;
   }
-  pi.on("session_shutdown", () => { close(); commands?.dispose(); commands = undefined; dock?.dispose(); dock = undefined; });
+  pi.on("session_shutdown", () => { close(); questions.clear(); commands?.dispose(); commands = undefined; dock?.dispose(); dock = undefined; });
 
   pi.registerCommand("lan", {
     description: "共享当前会话到 iPhone：/lan [本机局域网 IP]，关闭用 /lan off",
@@ -155,6 +164,15 @@ export default function (pi: ExtensionAPI) {
               return state && { id: ctx.sessionManager.getSessionId(), ...state };
             },
             models: () => ({ id: ctx.sessionManager.getSessionId(), models: sessionModels(ctx).map(modelItem) }),
+            questions: () => {
+              const id = ctx.sessionManager.getSessionId();
+              return { id, ...questions.snapshot(id) };
+            },
+            answerQuestion: async (sessionId, toolCallId, requestId, answers) => {
+              if (sessionId !== ctx.sessionManager.getSessionId()) throw new RequestError(409, "会话已更换，请重新扫码");
+              return await questions.answer(sessionId, toolCallId, requestId, answers);
+            },
+            questionReceipt: requestId => questions.lookup(ctx.sessionManager.getSessionId(), requestId),
             selectModel: async (sessionId, provider, id) => {
               if (sessionId !== ctx.sessionManager.getSessionId()) throw new RequestError(409, "会话已更换，请重新扫码");
               const model = sessionModels(ctx).find(m => m.provider === provider && m.id === id);

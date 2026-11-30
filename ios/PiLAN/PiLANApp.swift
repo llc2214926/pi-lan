@@ -156,6 +156,9 @@ struct MainView: View {
                             Text("\(item.index)").foregroundStyle(selected ? theme.accent : theme.dim)
                             Circle().fill(item.color(theme)).frame(width: 7, height: 7)
                             Text(item.name).lineLimit(1)
+                            if let count = item.snapshot.questionnaires?.count, count > 0 {
+                                Text("待回答 \(count)").foregroundStyle(theme.yellow).fontWeight(.semibold)
+                            }
                             if item.unread { Text("NEW").foregroundStyle(theme.green).fontWeight(.bold) }
                         }.font(.system(size: 12, design: .monospaced)).padding(.horizontal, 10).frame(height: 30)
                             .panel(selected ? theme.surface2 : theme.surface, selected ? theme.accent : theme.border)
@@ -229,6 +232,10 @@ struct SessionList: View {
                 Text(item.snapshot.cwd ?? "").truncationMode(.head); Spacer(minLength: 3)
                 Text([item.address, item.snapshot.contextLabel].compactMap { $0 }.joined(separator: " · "))
             }.lineLimit(1).foregroundStyle(theme.muted)
+            if let count = item.snapshot.questionnaires?.count, count > 0 {
+                Text("待回答 \(count)").foregroundStyle(theme.yellow).padding(.horizontal, 7).frame(minHeight: 36)
+                    .panel(theme.yellowBg, theme.yellow.opacity(0.5))
+            }
             if let reason = item.disconnectReason { Text(reason).foregroundStyle(theme.red).padding(5).background(theme.redBg) }
             Text(item.lastPreview).lineLimit(1).foregroundStyle(theme.muted).padding(6)
                 .frame(maxWidth: .infinity, alignment: .leading).panel(theme.bg, theme.border)
@@ -266,6 +273,11 @@ struct SplitView: View {
                             Text("[\(item.index)] \(item.name)").bold().lineLimit(1)
                             if let branch = item.snapshot.branch { Text(branch).lineLimit(1).foregroundStyle(theme.dim) }
                             Spacer(minLength: 2); sessionBadge(item, theme)
+                            if let questionnaire = item.selectedQuestionnaire, item.snapshot.questionnaires?.contains(where: { $0.id == questionnaire.id }) == true {
+                                Chip("待回答 \(item.snapshot.questionnaires?.count ?? 0)", theme.yellow) {
+                                    store.selectQuestionnaire(questionnaire.id, for: id); store.select(id); store.screen = .chat
+                                }.accessibilityLabel("打开待回答问卷")
+                            }
                             if item.busy { Chip("■ 停", theme.red) { Task { await store.submit(id, stop: true) } } }
                             if store.splitSessionIDs.count == 2 {
                                 Chip("换", theme.muted) { store.cycleSplitPane(pane) }.accessibilityLabel("切换窗格会话")
