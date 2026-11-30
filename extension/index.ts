@@ -112,13 +112,24 @@ export default function (pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const arg = args.trim();
       if (arg === "off") { close(); ctx.ui.setStatus("pi-lan", undefined); ctx.ui.notify("局域网共享已关闭", "info"); return; }
+      const options = interfaces();
+      const labels = options.map(n => `${n.address} (${n.name})`);
+      const addresses = options.map(n => `/lan ${n.address}`);
+      const address = share?.link.slice("pilan://".length).split(":", 1)[0];
+      const currentNic = options.find(n => n.address === address);
+      if (arg && !options.some(n => n.address === arg)) {
+        ctx.ui.notify(labels.length ? `请指定当前可用的地址：\n${addresses.join("\n")}` : "没有可用的局域网 IPv4，请先连接 Wi-Fi 或以太网。", "warning");
+        return;
+      }
+      if (share && ((arg && arg !== address) || (!arg && !currentNic))) {
+        close();
+        ctx.ui.setStatus("pi-lan", undefined);
+      }
       if (!share) {
-        const options = interfaces();
-        const labels = options.map(n => `${n.address} (${n.name})`);
         let nic = options.find(n => n.address === arg || (!arg && options.length === 1));
         const canChoose = !arg && options.length > 1 && ctx.hasUI;
         if (!nic && !canChoose) {
-          ctx.ui.notify(labels.length ? `请指定手机同网段的地址：\n${labels.map(label => `/lan ${label}`).join("\n")}` : "没有可用的局域网 IPv4，请先连接 Wi-Fi 或以太网。", "warning");
+          ctx.ui.notify(labels.length ? `请指定手机同网段的地址：\n${addresses.join("\n")}` : "没有可用的局域网 IPv4，请先连接 Wi-Fi 或以太网。", "warning");
           return;
         }
         const current = ++generation;

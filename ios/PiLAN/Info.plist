@@ -13,7 +13,7 @@
     <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>Pi LAN pairing</string><key>CFBundleURLSchemes</key><array><string>pilan</string></array></dict></array>
     <key>LSRequiresIPhoneOS</key><true/>
     <key>NSCameraUsageDescription</key><string>扫描电脑 Pi 终端显示的 /lan 配对二维码以连接会话。</string>
-    <key>NSLocalNetworkUsageDescription</key><string>连接同一 Wi-Fi 上你主动共享的 Pi 会话，查看并发送消息。</string>
+    <key>NSLocalNetworkUsageDescription</key><string>连接同一 Wi-Fi 或本机个人热点上的 Pi 会话，查看并发送消息。</string>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
     <key>UILaunchScreen</key><dict/>
     <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>

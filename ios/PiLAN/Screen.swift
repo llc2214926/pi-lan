@@ -144,8 +144,8 @@ final class SessionStore: ObservableObject {
         try Task.checkCancellation()
         guard let value else { throw LANFailure("未收到会话。") }
         let alias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Re-scanning a rotated credential replaces only the verified session, never a namesake.
-        if let index = sessions.firstIndex(where: { $0.client.pair == client.pair || (!$0.online && $0.snapshot.id == value.id && $0.client.pair.base.host == client.pair.base.host) }) {
+        // The authenticated session ID, not its transient IP, identifies this Pi session.
+        if let index = sessions.firstIndex(where: { $0.client.pair == client.pair || $0.snapshot.id == value.id }) {
             sessions[index].client.close()
             sessions[index].dockDetails = nil; sessions[index].commandDirectory = nil; sessions[index].commandsValidated = true
             sessions[index].client = client; sessions[index].snapshot = value; sessions[index].etag = tag
