@@ -185,6 +185,13 @@ struct SessionView: View {
                     Chip("↗ 多会话群发", theme.accent) {
                         showBroadcast = true
                     }.disabled(store.liveSessions.isEmpty)
+                    if item.commandsRev != nil {
+                        Chip("/ 命令建议", theme.accent) {
+                            if item.draft.isEmpty { draft.wrappedValue = "/" }
+                            draftFocused = true
+                        }.disabled(!item.draft.isEmpty && commandQuery(item.draft) == nil)
+                            .keepsDraftFocus().accessibilityIdentifier("slashSuggestions")
+                    }
                     Chip("/ 快捷指令", theme.muted) { showPrompts = true }
                     Chip("继续", theme.muted) { insert("继续") }
                 }
@@ -201,7 +208,40 @@ struct SessionView: View {
                     .disabled(!item.online || item.submitting || item.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("send")
             }.padding(8).panel(theme.bg, theme.borderStrong)
+                .overlay(alignment: .top) {
+                    commandPopup.alignmentGuide(.top) { $0[.bottom] + 3 }
+                }.zIndex(1)
         }.padding(.horizontal, 12).padding(.vertical, 8).background(theme.surface)
+            .task(id: catalogRequest) {
+                guard catalogRequest.revision != nil else { return }
+                do { try await store.refreshCommands(item) }
+                catch { if !Task.isCancelled { notice = "暂时无法读取命令建议，可重新输入 / 重试。" } }
+            }
+    }
+
+    private struct CatalogRequest: Equatable { let client: ObjectIdentifier; let revision: Int? }
+    private var catalogRequest: CatalogRequest {
+        let needs = phase == .active && commandQuery(item.draft) != nil && item.commandDirectory?.commandsRev != item.commandsRev
+        return CatalogRequest(client: ObjectIdentifier(item.client), revision: needs ? item.commandsRev : nil)
+    }
+
+    @ViewBuilder private var commandPopup: some View {
+        if let rev = item.commandsRev {
+            if let query = commandQuery(item.draft), let directory = item.commandDirectory, directory.commandsRev == rev {
+                let matches = CommandMatcher.matches(directory.commands, query: query)
+                if !matches.isEmpty {
+                    CommandPopup(items: matches, mirror: nil, theme: theme, pick: pickCommand).id(item.draft)
+                }
+            } else if item.draft.isEmpty, let menu = item.snapshot.commandMenu, menu.valid {
+                CommandPopup(items: menu.items, mirror: menu, theme: theme, pick: pickCommand)
+            }
+        }
+    }
+
+    private func pickCommand(_ cmd: CommandItem) {
+        guard let current = store.activeSession, current.id == item.id, current.client === item.client,
+              let rev = current.commandsRev, rev == item.commandsRev, !cmd.name.isEmpty, commandQuery("/" + cmd.name) != nil else { return }
+        draft.wrappedValue = "/\(cmd.name) "; draftFocused = true
     }
     private func submit(stop: Bool) {
         notice = ""; draftFocused = false
@@ -217,6 +257,47 @@ struct SessionView: View {
                 }.buttonStyle(.plain)
             }
         }.padding().font(.callout.monospaced()).presentationDetents([.medium]).presentationBackground(theme.surface)
+    }
+}
+
+private struct CommandPopup: View {
+    let items: [CommandItem]
+    let mirror: CommandMenu?
+    let theme: TUITheme
+    let pick: (CommandItem) -> Void
+    @ViewState private var firstVisible: Int?
+
+    var body: some View {
+        let selected = mirror?.selectedIndex ?? firstVisible ?? 0
+        VStack(spacing: 0) {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(items.indices, id: \.self) { index in
+                        let cmd = items[index], active = selected == (mirror?.offset ?? 0) + index
+                        Button { pick(cmd) } label: {
+                            HStack(spacing: 6) {
+                                Text(active ? "→" : " ").frame(width: 12)
+                                Text(verbatim: cmd.name).fontWeight(active ? .bold : .medium)
+                                    .frame(width: 104, alignment: .leading)
+                                Text(verbatim: cmd.detail).foregroundStyle(active ? theme.accent : theme.muted)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }.lineLimit(1).padding(.horizontal, 6).frame(height: 44).contentShape(Rectangle())
+                                .foregroundStyle(active ? theme.accent : theme.text)
+                                .background(active ? theme.accentDim : .clear, in: RoundedRectangle(cornerRadius: 5))
+                        }.buttonStyle(.plain).id(index).accessibilityIdentifier("command-\(cmd.name)")
+                            .accessibilityLabel("\(cmd.name)，\(cmd.detail)").accessibilityAddTraits(active ? .isSelected : [])
+                    }
+                }.scrollTargetLayout()
+            }.scrollPosition(id: $firstVisible, anchor: .top).frame(height: CGFloat(min(5, items.count)) * 44)
+            HStack {
+                Text("(\(selected + 1)/\(mirror?.total ?? items.count))").accessibilityIdentifier("commandCount")
+                Spacer()
+                Text(mirror.map { "电脑 \($0.prefix) · 点选填入" } ?? "本会话命令 · 点选填入").foregroundStyle(theme.green)
+            }.font(.system(size: 10, design: .monospaced)).foregroundStyle(theme.dim).padding(.horizontal, 6).padding(.top, 3)
+        }.font(.system(size: 11.5, design: .monospaced)).padding(5).background(theme.bgDeep)
+            .overlay(alignment: .top) { Color(hex: 0xd46a43).frame(height: 1) }
+            .overlay(alignment: .bottom) { Color(hex: 0xd46a43).opacity(0.45).frame(height: 1) }
+            .keepsDraftFocus()
     }
 }
 

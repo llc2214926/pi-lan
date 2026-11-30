@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync, randomBytes, timingSafeEqual, X509Cert
 import { createServer } from "node:https";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIPv4, Socket } from "node:net";
+import type { CommandSnapshot } from "./commands.ts";
 import type { DockFields } from "./dock.ts";
 import { networkInterfaces } from "node:os";
 
@@ -26,7 +27,7 @@ export class RequestError extends Error {
 }
 
 export type Line = { id: string; role: string; text: string; time?: number; tool?: string; state?: "running" | "done" | "error" };
-export type Snapshot = DockFields & {
+export type Snapshot = DockFields & Partial<Pick<CommandSnapshot, "commandsRev" | "commandMenu">> & {
   id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null;
   host?: string; cwd?: string; branch?: string; model?: string; tokens?: number; percent?: number; activeTools?: Line[];
 };
@@ -37,6 +38,7 @@ type Actions = {
   revision(): string;
   snapshot(before: string | null): Snapshot;
   dock?(full: boolean, structured: boolean, watching: boolean): { id: string } & DockFields;
+  commands?(): ({ id: string } & CommandSnapshot) | undefined;
   message(text: string, deliverAs?: DeliverMode): void;
   abort(): void;
   onPair?(): void;
@@ -91,9 +93,16 @@ export async function startBridge(nic: Interface, actions: Actions) {
       const url = new URL(req.url ?? "/", "https://local.invalid");
       if (req.method === "GET" && url.pathname === "/v1/session") {
         const before = url.searchParams.get("before"), fullDock = before === null && url.searchParams.get("dock") === "full";
+        const commands = before === null && !fullDock ? actions.commands?.() : undefined;
+        if (url.searchParams.has("commands")) {
+          if (url.searchParams.get("commands") !== "full" || before !== null || url.searchParams.has("dock")) return reply(res, 400);
+          if (!commands) return reply(res, 404, { error: "此会话暂无命令目录" });
+          return reply(res, 200, { id: commands.id, commandsRev: commands.commandsRev, commands: commands.commands });
+        }
+        const menu = commands && { commandsRev: commands.commandsRev, commandMenu: commands.commandMenu };
         const format = req.headers["x-pilan-dock"], structured = format === "2" || format === "2-open";
         const dock = before === null ? actions.dock?.(fullDock, structured, format === "2-open") : undefined;
-        const version = [before, fullDock, structured, fullDock && dock ? dock.id : actions.revision()];
+        const version = [before, fullDock, structured, fullDock && dock ? dock.id : actions.revision(), menu];
         const base = createHash("sha256").update(JSON.stringify(version)).digest("base64url");
         const tag = `"${base}.${dock?.dockRev ?? 0}"`, previous = req.headers["if-none-match"];
         res.setHeader("ETag", tag);
@@ -104,7 +113,7 @@ export async function startBridge(nic: Interface, actions: Actions) {
           return reply(res, 200, dock);
         }
         if (fullDock && dock) return reply(res, 200, dock);
-        const snapshot = { ...actions.snapshot(before), ...dock };
+        const snapshot = { ...actions.snapshot(before), ...dock, ...menu };
         // A new pairing is an unconditional latest-page read, not another phone's background poll.
         if (before === null && !fullDock && !req.headers["if-none-match"]) actions.onPair?.();
         return reply(res, 200, snapshot);

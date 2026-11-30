@@ -73,6 +73,8 @@ struct Snapshot: Decodable {
     let host, cwd, branch, model: String?
     let tokens: Int?
     let percent: Double?
+    var commandsRev: Int?
+    var commandMenu: CommandMenu?
     var dockRev: Int?
     var dockSummary: DockSummary?
     var dockBlocks: [DockBlock]?
@@ -143,10 +145,11 @@ final class LANClient {
     deinit { close() }
 
     private func request(_ path: String, method: String = "GET", before: String? = nil, dock: String? = nil,
-                         watching: Bool = false, tag: String? = nil, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
+                         commands: String? = nil, watching: Bool = false, tag: String? = nil, body: Data? = nil) async throws -> (Data, HTTPURLResponse) {
         var url = pair.base.appendingPathComponent("v1").appendingPathComponent(path)
         if let before { url.append(queryItems: [URLQueryItem(name: "before", value: before)]) }
         if let dock { url.append(queryItems: [URLQueryItem(name: "dock", value: dock)]) }
+        if let commands { url.append(queryItems: [URLQueryItem(name: "commands", value: commands)]) }
         var outgoing = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
         outgoing.httpMethod = method; outgoing.httpBody = body
         outgoing.setValue("Bearer \(pair.token)", forHTTPHeaderField: "Authorization")
@@ -189,6 +192,10 @@ final class LANClient {
         case 413: throw LANFailure("消息太长，请分开发送（每条最多 32 KiB）。")
         default: throw LANFailure("电脑拒绝了请求（HTTP \(http.statusCode)）。")
         }
+    }
+    func commandDirectory() async throws -> CommandDirectory {
+        let (data, _) = try await request("session", commands: "full")
+        return try JSONDecoder().decode(CommandDirectory.self, from: data)
     }
     func dockDetails() async throws -> DockDetails {
         let (data, _) = try await request("session", dock: "full")

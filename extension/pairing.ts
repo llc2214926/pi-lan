@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { getCellDimensions, matchesKey, parseColor, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { getCellDimensions, matchesKey, parseColor, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TUI } from "@earendil-works/pi-tui";
 import { encodeQr, renderTerminalQr } from "./qr.ts";
 
 const surface = parseColor("#1b1c27"), accent = parseColor("#b87ee6"), text = parseColor("#e2e3ea");
@@ -67,7 +67,7 @@ function pairingCard(theme: Theme, qr: ReturnType<typeof renderTerminalQr>,
   return tight ? lines : [paint(`╭${rule}╮`, accent), ...lines, paint(`╰${rule}╯`, accent)];
 }
 
-export async function showPairing(ctx: ExtensionContext, link: string, signal: AbortSignal) {
+export async function showPairing(ctx: ExtensionContext, link: string, signal: AbortSignal, onTerminal?: (tui: TUI) => void) {
   if (ctx.mode !== "tui") {
     ctx.ui.notify(`将完整链接粘贴到 Pi LAN。持有者可以读写本会话，请勿转发。\n${link}`, "info");
     return;
@@ -77,6 +77,7 @@ export async function showPairing(ctx: ExtensionContext, link: string, signal: A
   const compact = !process.env.TMUX && !process.env.STY &&
     (/^(iTerm\.app|WezTerm|ghostty|kitty)$/i.test(process.env.TERM_PROGRAM ?? "") || process.env.TERM === "xterm-kitty");
   await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
+    onTerminal?.(tui);
     let copy: CopyState = "ready";
     let cache: { width: number; height: number; aspect: number; lines: string[] } | undefined;
     const close = () => done();

@@ -55,6 +55,7 @@ struct PairedSession: Identifiable {
     var expandedSegments: Set<String> = []
     var snapshot: Snapshot {
         didSet {
+            if snapshot.id != oldValue.id || snapshot.commandsRev != oldValue.commandsRev { commandDirectory = nil }
             guard snapshot.id == oldValue.id else { expandedSegments.removeAll(); return }
             guard let old = oldValue.live, old.id != snapshot.live?.id || old.time != snapshot.live?.time,
                   expandedSegments.remove(old.id) != nil, let time = old.time else { return }
@@ -74,8 +75,13 @@ struct PairedSession: Identifiable {
     var notice = ""
     var deliverMode: DeliverMode = .steer
     var dockDetails: DockDetails?
+    var commandDirectory: CommandDirectory?
+    // A cached snapshot (including its menu) isn't live until the replacement connection revalidates it.
+    var commandsValidated = true
+    var commandsRev: Int? { online && commandsValidated ? snapshot.commandsRev : nil }
 
     mutating func interruptConnection() {
+        commandDirectory = nil; commandsValidated = false
         client.close()
         if online && submitting { notice = "连接已切换，上一操作可能已送达。请核对对话后再重试。" }
         submitting = false // Keep the draft and its pending message ID for an explicit retry.
@@ -135,7 +141,7 @@ final class SessionStore: ObservableObject {
         // Re-scanning a rotated credential replaces only the verified session, never a namesake.
         if let index = sessions.firstIndex(where: { $0.client.pair == client.pair || (!$0.online && $0.snapshot.id == value.id && $0.client.pair.base.host == client.pair.base.host) }) {
             sessions[index].client.close()
-            sessions[index].dockDetails = nil
+            sessions[index].dockDetails = nil; sessions[index].commandDirectory = nil; sessions[index].commandsValidated = true
             sessions[index].client = client; sessions[index].snapshot = value; sessions[index].etag = tag
             sessions[index].manualDisconnect = false; sessions[index].disconnectReason = nil; sessions[index].notice = ""; sessions[index].submitting = false
             if !alias.isEmpty { sessions[index].alias = alias }
@@ -165,6 +171,7 @@ final class SessionStore: ObservableObject {
                 }
                 sessions[currentIndex].snapshot = value
             }
+            sessions[currentIndex].commandsValidated = true
             sessions[currentIndex].etag = tag ?? sessions[currentIndex].etag
             sessions[currentIndex].manualDisconnect = false; sessions[currentIndex].disconnectReason = nil; sessions[currentIndex].submitting = false
             if !quiet { sessions[currentIndex].notice = "已重新连接。" }
@@ -204,6 +211,15 @@ final class SessionStore: ObservableObject {
         for index in sessions.indices where sessions[index].unread && ids.contains(sessions[index].id) { sessions[index].unread = false }
     }
     func select(_ id: UUID) { activeSessionID = id; markRead([id]) }
+
+    func refreshCommands(_ item: PairedSession) async throws {
+        guard let rev = item.commandsRev, item.commandDirectory?.commandsRev != rev else { return }
+        let full = try await item.client.commandDirectory()
+        try Task.checkCancellation()
+        guard screen == .chat, activeSessionID == item.id, full.id == item.snapshot.id, full.commandsRev == rev,
+              let index = sessions.firstIndex(where: { $0.id == item.id && $0.client === item.client && $0.commandsRev == rev }) else { return }
+        sessions[index].commandDirectory = full
+    }
 
     func refreshDock(_ item: PairedSession) async throws {
         guard item.online, let rev = item.snapshot.dockRev, item.dockDetails?.dockRev != rev,
@@ -271,6 +287,7 @@ final class SessionStore: ObservableObject {
                     previous = next
                     sessions[index].snapshot = next; sessions[index].etag = newTag
                 }
+                if !sessions[index].commandsValidated { sessions[index].commandsValidated = true }
                 tag = newTag
             } catch {
                 if !Task.isCancelled, sessions.contains(where: { $0.id == item.id && $0.client === item.client && $0.online }) {

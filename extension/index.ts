@@ -3,6 +3,7 @@ import { homedir, hostname } from "node:os";
 import { execFileSync } from "node:child_process";
 import { VERSION, type ExtensionAPI, type ExtensionContext, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
 import { interfaces, RequestError, startBridge, type Line } from "./bridge.ts";
+import { observeCommands } from "./commands.ts";
 import { observeDock } from "./dock.ts";
 import { showPairing } from "./pairing.ts";
 
@@ -70,10 +71,13 @@ export default function (pi: ExtensionAPI) {
   let share: Awaited<ReturnType<typeof startBridge>> | undefined;
   let live: Message | undefined;
   const activeTools = new Map<string, Line>();
+  let commands: ReturnType<typeof observeCommands> | undefined;
   let dock: ReturnType<typeof observeDock> | undefined;
   let revision = 0, generation = 0, paired = false;
   let dialog: AbortController | undefined;
   pi.on("session_start", (_e, ctx) => {
+    commands?.dispose();
+    commands = ctx.mode === "tui" ? observeCommands(ctx.ui) : undefined;
     dock?.dispose();
     dock = ctx.mode === "tui" ? observeDock(ctx.ui, ctx.sessionManager.getSessionId()) : undefined;
   });
@@ -92,7 +96,7 @@ export default function (pi: ExtensionAPI) {
     share?.close(); share = undefined; live = undefined; paired = false; activeTools.clear();
     dialog?.abort(); dialog = undefined;
   }
-  pi.on("session_shutdown", () => { close(); dock?.dispose(); dock = undefined; });
+  pi.on("session_shutdown", () => { close(); commands?.dispose(); commands = undefined; dock?.dispose(); dock = undefined; });
 
   pi.registerCommand("lan", {
     description: "共享当前会话到 iPhone：/lan [本机局域网 IP]，关闭用 /lan off",
@@ -126,6 +130,10 @@ export default function (pi: ExtensionAPI) {
           const next = await startBridge(nic, {
             revision: () => JSON.stringify([ctx.sessionManager.getLeafId(), name(), ctx.model?.id, ctx.thinkingLevel, ctx.isIdle(), revision]),
             dock: (full, structured, watching) => dock?.snapshot(full, structured, watching) ?? { id: ctx.sessionManager.getSessionId() },
+            commands: () => {
+              const state = commands?.read();
+              return state && { id: ctx.sessionManager.getSessionId(), ...state };
+            },
             snapshot: before => {
               const usage = ctx.getContextUsage?.();
               return { id: ctx.sessionManager.getSessionId(), name: name(), busy: !ctx.isIdle(), host, cwd, branch,
@@ -150,7 +158,7 @@ export default function (pi: ExtensionAPI) {
       if (!paired) ctx.ui.setStatus("pi-lan", "iPhone 等待扫码 · /lan off");
       dialog?.abort();
       const shown = new AbortController(); dialog = shown;
-      try { await showPairing(ctx, share.link, shown.signal); }
+      try { await showPairing(ctx, share.link, shown.signal, commands?.attach); }
       finally { if (dialog === shown) dialog = undefined; }
     },
   });

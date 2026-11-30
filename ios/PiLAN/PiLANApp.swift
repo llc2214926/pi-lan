@@ -6,16 +6,36 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 @main
 struct PiLANApp: App {
     var body: some Scene {
-        WindowGroup { MainView().background(KeyboardDismissTap().allowsHitTesting(false)) }
+        WindowGroup {
+            MainView().backgroundPreferenceValue(DraftFocusRegions.self) { regions in
+                KeyboardDismissTap(regions: regions).allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+// Taps on a command suggestion or its shortcut belong to the draft, not to outside-tap dismissal.
+struct DraftFocusRegions: PreferenceKey {
+    static let defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) { value += nextValue() }
+}
+
+extension View {
+    func keepsDraftFocus() -> some View {
+        background(GeometryReader { proxy in
+            Color.clear.preference(key: DraftFocusRegions.self, value: [proxy.frame(in: .global)])
+        })
     }
 }
 
 // Observe the window so the same tap works in sheets without covering buttons or scroll views.
 private struct KeyboardDismissTap: UIViewRepresentable {
+    let regions: [CGRect]
     func makeUIView(context: Context) -> Host { Host() }
-    func updateUIView(_ view: Host, context: Context) {}
+    func updateUIView(_ view: Host, context: Context) { view.regions = regions }
 
     final class Host: UIView, UIGestureRecognizerDelegate {
+        var regions: [CGRect] = []
         private lazy var tap: UITapGestureRecognizer = {
             let tap = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
             tap.delegate = self
@@ -36,6 +56,7 @@ private struct KeyboardDismissTap: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if regions.contains(where: { $0.contains(touch.location(in: window)) }) { return false }
             var view = touch.view
             while let current = view {
                 if current is UITextField || (current as? UITextView)?.isEditable == true { return false }
