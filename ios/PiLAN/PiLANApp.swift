@@ -141,7 +141,6 @@ struct MainView: View {
             Chip("⊟ 分屏", store.screen == .split ? theme.accent : theme.muted) {
                 store.screen = store.screen == .split && item != nil ? .chat : .split
             }.accessibilityIdentifier("split")
-            Chip("⌖ 扫码", theme.accent) { store.screen = .scan }.accessibilityIdentifier("scan")
         }.padding(.horizontal, 12).padding(.vertical, 6)
     }
 
@@ -163,6 +162,7 @@ struct MainView: View {
                     }.buttonStyle(.plain).accessibilityIdentifier("tab-\(item.index)")
                 }
                 Chip("+ 扫码添加", theme.accent, dashed: true) { store.screen = .scan }
+                    .accessibilityIdentifier("scan")
             }.padding(.horizontal, 12).padding(.vertical, 7)
         }.background(theme.bgDeep)
     }

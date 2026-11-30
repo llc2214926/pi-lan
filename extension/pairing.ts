@@ -24,7 +24,7 @@ function pairingCard(theme: Theme, qr: ReturnType<typeof renderTerminalQr>,
   const inner = width - 4; // border and one cell of padding on either side
   const title = (w: number) => paint(clip(w >= 29 ? "Pi LAN 配对二维码（临时浮层）" : "Pi LAN 配对二维码", w), text, true);
   const status = "● 连入后自动收起，不打断 Pi 输出。";
-  const scan = "打开手机 Pi LAN，点「⌖ 扫码」\n对准左侧二维码。";
+  const scan = "打开手机 Pi LAN\n点「+ 扫码添加」\n对准左侧二维码。";
   const right = inner - qr.width - 2;
   const info = right >= 18 ? [title(right), "", ...wrapTextWithAnsi(scan, right).map(s => paint(s)), "",
     ...wrapTextWithAnsi(status, right).map(s => paint(s, green)), "", paint(clip(preview, right)), keys(right)] : [];
