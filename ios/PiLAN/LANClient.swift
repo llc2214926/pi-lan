@@ -73,6 +73,7 @@ struct Snapshot: Decodable {
     let host, cwd, branch, model: String?
     let tokens: Int?
     let percent: Double?
+    var modelPicker: ModelPickerState?
     var commandsRev: Int?
     var commandMenu: CommandMenu?
     var dockRev: Int?
@@ -168,8 +169,14 @@ final class LANClient {
                 if closed && inFlight == 0 { session.invalidateAndCancel() }
             }
         }
-        let data: Data, response: URLResponse
-        do { (data, response) = try await session.data(for: outgoing) }
+        let (data, response) = try await transfer(outgoing)
+        guard let http = response as? HTTPURLResponse else { throw LANFailure("电脑没有返回会话数据。") }
+        try checkStatus(http.statusCode, path: path, data: data)
+        return (data, http)
+    }
+
+    private func transfer(_ outgoing: URLRequest) async throws -> (Data, URLResponse) {
+        do { return try await session.data(for: outgoing) }
         catch let error as URLError {
             if lifecycle.withLock({ closed }) { throw CancellationError() }
             switch error.code {
@@ -184,14 +191,30 @@ final class LANClient {
             default: throw error
             }
         }
-        guard let http = response as? HTTPURLResponse else { throw LANFailure("电脑没有返回会话数据。") }
-        switch http.statusCode {
-        case 200, 202, 304: return (data, http)
+    }
+
+    private func checkStatus(_ status: Int, path: String, data: Data) throws {
+        switch status {
+        case 200, 202, 304: return
         case 401, 410: throw LANFailure("配对已失效，请在电脑重新执行 /lan 并扫码。")
+        case 409 where path == "model": throw LANFailure("原会话已更换，请重新扫码。")
+        case 422 where path == "model":
+            let reason = try? JSONDecoder().decode([String: String].self, from: data)
+            throw LANFailure(reason?["error"] ?? "模型不可用，请刷新列表。")
         case 409: throw LANFailure("电脑已切换分支，请返回最新消息。")
         case 413: throw LANFailure("消息太长，请分开发送（每条最多 32 KiB）。")
-        default: throw LANFailure("电脑拒绝了请求（HTTP \(http.statusCode)）。")
+        default: throw LANFailure("电脑拒绝了请求（HTTP \(status)）。")
         }
+    }
+    func models(for sessionID: String) async throws -> [ModelItem] {
+        let (data, _) = try await request("models")
+        let directory = try JSONDecoder().decode(ModelDirectory.self, from: data)
+        guard directory.id == sessionID else { throw LANFailure("原会话已更换，请重新扫码。") }
+        return directory.models
+    }
+    func selectModel(_ model: ModelItem, for sessionID: String) async throws {
+        let body = try JSONEncoder().encode(["sessionId": sessionID, "provider": model.provider, "id": model.id])
+        _ = try await request("model", method: "POST", body: body)
     }
     func commandDirectory() async throws -> CommandDirectory {
         let (data, _) = try await request("session", commands: "full")

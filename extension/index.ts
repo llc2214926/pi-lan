@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import { homedir, hostname } from "node:os";
 import { execFileSync } from "node:child_process";
 import { VERSION, type ExtensionAPI, type ExtensionContext, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
-import { interfaces, RequestError, startBridge, type Line } from "./bridge.ts";
+import { interfaces, RequestError, startBridge, type Line, type ModelItem } from "./bridge.ts";
 import { observeCommands } from "./commands.ts";
 import { observeDock } from "./dock.ts";
 import { showPairing } from "./pairing.ts";
@@ -56,6 +56,15 @@ function page(ctx: ExtensionContext, before: string | null) {
     if (row) rows.push(row);
   }
   return { messages: rows.reverse(), before: i > 0 ? entries[i].id : null };
+}
+
+// Never serialize Pi's model objects: they can include provider URLs and private headers.
+function modelItem({ provider, id, name }: ModelItem): ModelItem { return { provider, id, name }; }
+function sessionModels(ctx: ExtensionContext) {
+  const available = ctx.modelRegistry.getAvailable(), scoped = ctx.scopedModels;
+  if (!scoped.length) return available;
+  const byKey = new Map(available.map(m => [`${m.provider}\0${m.id}`, m]));
+  return scoped.flatMap(({ model }) => byKey.get(`${model.provider}\0${model.id}`) ?? []);
 }
 
 function gitBranch(cwd: string) {
@@ -128,15 +137,25 @@ export default function (pi: ExtensionAPI) {
         const cwd = ctx.cwd.startsWith(`${homedir()}/`) ? `~${ctx.cwd.slice(homedir().length)}` : ctx.cwd;
         try {
           const next = await startBridge(nic, {
-            revision: () => JSON.stringify([ctx.sessionManager.getLeafId(), name(), ctx.model?.id, ctx.thinkingLevel, ctx.isIdle(), revision]),
+            revision: () => JSON.stringify([ctx.sessionManager.getLeafId(), name(), ctx.model?.provider, ctx.model?.id, ctx.thinkingLevel, ctx.isIdle(), revision]),
             dock: (full, structured, watching) => dock?.snapshot(full, structured, watching) ?? { id: ctx.sessionManager.getSessionId() },
             commands: () => {
               const state = commands?.read();
               return state && { id: ctx.sessionManager.getSessionId(), ...state };
             },
+            models: () => ({ id: ctx.sessionManager.getSessionId(), models: sessionModels(ctx).map(modelItem) }),
+            selectModel: async (sessionId, provider, id) => {
+              if (sessionId !== ctx.sessionManager.getSessionId()) throw new RequestError(409, "会话已更换，请重新扫码");
+              const model = sessionModels(ctx).find(m => m.provider === provider && m.id === id);
+              if (!model) throw new RequestError(422, "该模型已不在当前会话的可选列表中，请刷新列表");
+              if (ctx.model?.provider === provider && ctx.model.id === id) return;
+              const selected = await pi.setModel(model).catch(() => false);
+              if (!selected) throw new RequestError(422, "未能确认切换，请检查电脑上的模型和提供商配置");
+            },
             snapshot: before => {
               const usage = ctx.getContextUsage?.();
               return { id: ctx.sessionManager.getSessionId(), name: name(), busy: !ctx.isIdle(), host, cwd, branch,
+                modelPicker: before === null ? { current: ctx.model && modelItem(ctx.model) } : undefined,
                 model: [ctx.model?.id, ctx.thinkingLevel].filter(Boolean).join(" · "), tokens: usage?.tokens ?? undefined, percent: usage?.percent ?? undefined,
                 ...page(ctx, before), live: !before && live ? messageLine("stream", live) : null, activeTools: before ? [] : [...activeTools.values()] };
             },

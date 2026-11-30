@@ -197,17 +197,28 @@ struct SessionView: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 7) {
-                Text("›").font(.headline.monospaced()).foregroundStyle(theme.accent)
-                TextField("发给 \(item.name)…", text: draft, axis: .vertical)
-                    .lineLimit(1...5).focused($draftFocused).disabled(!item.online).accessibilityIdentifier("draft")
-                if item.busy {
-                    Chip("■ 停止", theme.red) { submit(stop: true) }.disabled(item.submitting)
-                        .accessibilityLabel("停止本轮").accessibilityIdentifier("abort")
-                }
-                Button("发送") { submit(stop: false) }.buttonStyle(.borderedProminent)
-                    .disabled(!item.online || item.submitting || item.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityIdentifier("send")
-            }.padding(8).panel(theme.bg, theme.borderStrong)
+                Group {
+                    Text("›").font(.headline.monospaced()).foregroundStyle(theme.accent)
+                    TextField("发给 \(item.name)…", text: draft, axis: .vertical)
+                        .lineLimit(1...5).focused($draftFocused).disabled(!item.online).accessibilityIdentifier("draft")
+                    if item.busy {
+                        Chip("■ 停止", theme.red) { submit(stop: true) }.disabled(item.submitting)
+                            .accessibilityLabel("停止本轮").accessibilityIdentifier("abort")
+                    }
+                }.padding(.vertical, 8)
+                Group {
+                    if modelQuery(item.draft) != nil {
+                        Button("取消") { draft.wrappedValue = "" }.buttonStyle(.bordered)
+                            .disabled(item.submitting).keepsDraftFocus()
+                            .accessibilityLabel("取消选择模型").accessibilityIdentifier("cancelModel")
+                    } else {
+                        Button("发送") { submit(stop: false) }.buttonStyle(.borderedProminent)
+                            .disabled(!item.online || item.submitting
+                                      || item.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .accessibilityIdentifier("send")
+                    }
+                }.font(.footnote.weight(.semibold)).controlSize(.mini).padding(.bottom, 6)
+            }.padding(.horizontal, 8).panel(theme.bg, theme.borderStrong)
                 .overlay(alignment: .top) {
                     commandPopup.alignmentGuide(.top) { $0[.bottom] + 3 }
                 }.zIndex(1)
@@ -221,12 +232,24 @@ struct SessionView: View {
 
     private struct CatalogRequest: Equatable { let client: ObjectIdentifier; let revision: Int? }
     private var catalogRequest: CatalogRequest {
-        let needs = phase == .active && commandQuery(item.draft) != nil && item.commandDirectory?.commandsRev != item.commandsRev
+        let needs = phase == .active && modelQuery(item.draft) == nil && commandQuery(item.draft) != nil && item.commandDirectory?.commandsRev != item.commandsRev
         return CatalogRequest(client: ObjectIdentifier(item.client), revision: needs ? item.commandsRev : nil)
     }
 
     @ViewBuilder private var commandPopup: some View {
-        if let rev = item.commandsRev {
+        if let query = modelQuery(item.draft) {
+            if phase == .active, item.online, item.commandsValidated {
+                if item.snapshot.modelPicker != nil {
+                    ModelPopup(item: item, query: query, theme: theme) { model in
+                        notice = ""
+                        try await store.selectModel(model, for: item)
+                    }.id(ObjectIdentifier(item.client))
+                } else {
+                    Text("电脑扩展不支持模型选择，请更新扩展后重新配对。")
+                        .font(.caption).padding(8).frame(maxWidth: .infinity).panel(theme.surface, theme.border)
+                }
+            }
+        } else if let rev = item.commandsRev {
             if let query = commandQuery(item.draft), let directory = item.commandDirectory, directory.commandsRev == rev {
                 let matches = CommandMatcher.matches(directory.commands, query: query)
                 if !matches.isEmpty {
@@ -257,6 +280,79 @@ struct SessionView: View {
                 }.buttonStyle(.plain)
             }
         }.padding().font(.callout.monospaced()).presentationDetents([.medium]).presentationBackground(theme.surface)
+    }
+}
+
+private struct ModelPopup: View {
+    let item: PairedSession
+    let query: String
+    let theme: TUITheme
+    let select: (ModelItem) async throws -> Void
+    @ViewState private var models: [ModelItem]?
+    @ViewState private var problem: String?
+    @ViewState private var attempt = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(item.submitting ? "正在切换模型…" : "选择会话模型").bold()
+                Spacer()
+                Text("空格后输入关键词筛选").foregroundStyle(theme.muted)
+            }
+            if let problem {
+                Text(problem).foregroundStyle(theme.red)
+                Button("刷新列表") { attempt += 1 }
+            } else if let models {
+                let matches = models.filter { $0.matches(query) }
+                if matches.isEmpty {
+                    Text(models.isEmpty ? "当前会话没有可用模型，请检查电脑上的模型配置。" : "没有匹配的模型")
+                        .foregroundStyle(theme.muted).padding(.vertical, 6)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(matches, id: \.self) { model in row(model) }
+                        }
+                    }.frame(height: CGFloat(min(5, matches.count)) * 44).id(query)
+                }
+            } else { ProgressView("正在读取模型…") }
+        }.font(.caption.monospaced()).padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            .panel(theme.bgDeep, theme.borderStrong).keepsDraftFocus()
+            .task(id: attempt) { await load() }
+    }
+
+    private func row(_ model: ModelItem) -> some View {
+        let current = item.snapshot.modelPicker?.current == model
+        return Button {
+            Task {
+                do { try await select(model) }
+                catch is CancellationError { }
+                catch { problem = error.localizedDescription }
+            }
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: model.id).fontWeight(.semibold)
+                    Text(verbatim: model.name == model.id ? model.provider : "\(model.provider) · \(model.name)")
+                        .foregroundStyle(theme.muted)
+                }.lineLimit(1)
+                Spacer()
+                if current { Text("✓ 当前").foregroundStyle(theme.accent) }
+            }.padding(.horizontal, 6).frame(height: 44).contentShape(Rectangle())
+                .background(current ? theme.accentDim : .clear, in: RoundedRectangle(cornerRadius: 5))
+        }.buttonStyle(.plain).disabled(item.submitting).accessibilityIdentifier("model-\(model.reference)")
+            .accessibilityAddTraits(current ? .isSelected : [])
+    }
+
+    @MainActor private func load() async {
+        problem = nil; models = nil
+        do {
+            var choices = try await item.client.models(for: item.snapshot.id)
+            try Task.checkCancellation()
+            if let current = item.snapshot.modelPicker?.current, let index = choices.firstIndex(of: current) {
+                choices.insert(choices.remove(at: index), at: 0)
+            }
+            models = choices
+        } catch { if !Task.isCancelled { problem = error.localizedDescription } }
     }
 }
 

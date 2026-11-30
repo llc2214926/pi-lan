@@ -294,7 +294,7 @@ struct SplitView: View {
                             TextField("发给 \(item.name)…", text: store.draft(for: id))
                                 .accessibilityIdentifier("paneDraft-\(item.index)")
                                 .onSubmit { Task { await store.submit(id) } }
-                            Chip("发", theme.accent) { Task { await store.submit(id) } }
+                            Chip(modelQuery(item.draft) == nil ? "发" : "选模型", theme.accent) { Task { await store.submit(id) } }
                                 .disabled(item.submitting || item.draft.isEmpty).accessibilityIdentifier("paneSend-\(item.index)")
                         }.padding(6).background(theme.bg)
                     }.panel(theme.surface, store.activeSessionID == id ? theme.accent : theme.border)

@@ -27,8 +27,10 @@ export class RequestError extends Error {
 }
 
 export type Line = { id: string; role: string; text: string; time?: number; tool?: string; state?: "running" | "done" | "error" };
+export type ModelItem = { provider: string; id: string; name: string };
 export type Snapshot = DockFields & Partial<Pick<CommandSnapshot, "commandsRev" | "commandMenu">> & {
   id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null;
+  modelPicker?: { current?: ModelItem };
   host?: string; cwd?: string; branch?: string; model?: string; tokens?: number; percent?: number; activeTools?: Line[];
 };
 
@@ -39,6 +41,8 @@ type Actions = {
   snapshot(before: string | null): Snapshot;
   dock?(full: boolean, structured: boolean, watching: boolean): { id: string } & DockFields;
   commands?(): ({ id: string } & CommandSnapshot) | undefined;
+  models(): { id: string; models: ModelItem[] };
+  selectModel(sessionId: string, provider: string, id: string): Promise<void>;
   message(text: string, deliverAs?: DeliverMode): void;
   abort(): void;
   onPair?(): void;
@@ -49,7 +53,7 @@ function reply(res: ServerResponse, status: number, data?: unknown) {
   res.end(data === undefined ? undefined : JSON.stringify(data));
 }
 
-async function messageBody(req: IncomingMessage): Promise<{ id: string; text: string; deliverAs?: DeliverMode }> {
+async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   if (req.headers["content-type"]?.split(";")[0].trim() !== "application/json") throw new RequestError(415, "需要 JSON");
   const chunks: Buffer[] = [];
   let size = 0;
@@ -62,11 +66,16 @@ async function messageBody(req: IncomingMessage): Promise<{ id: string; text: st
   let body: unknown;
   try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
   catch { throw new RequestError(400, "JSON 无效"); }
-  if (!body || typeof body !== "object" || !("id" in body) || typeof body.id !== "string" ||
-      !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(body.id) || !("text" in body) ||
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new RequestError(400, "需要 JSON 对象");
+  return body as Record<string, unknown>;
+}
+
+async function messageBody(req: IncomingMessage): Promise<{ id: string; text: string; deliverAs?: DeliverMode }> {
+  const body = await jsonBody(req);
+  if (typeof body.id !== "string" || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(body.id) ||
       typeof body.text !== "string" || !body.text.trim()) throw new RequestError(400, "需要消息编号和非空文本");
   if (Buffer.byteLength(body.text) > 32768) throw new RequestError(413, "消息超过 32 KiB");
-  const deliverAs = "deliverAs" in body ? body.deliverAs : undefined;
+  const deliverAs = body.deliverAs;
   if (deliverAs !== undefined && deliverAs !== "steer" && deliverAs !== "followUp") throw new RequestError(400, "投递模式无效");
   return { id: body.id.toLowerCase(), text: body.text, deliverAs };
 }
@@ -117,6 +126,16 @@ export async function startBridge(nic: Interface, actions: Actions) {
         // A new pairing is an unconditional latest-page read, not another phone's background poll.
         if (before === null && !fullDock && !req.headers["if-none-match"]) actions.onPair?.();
         return reply(res, 200, snapshot);
+      }
+      if (req.method === "GET" && url.pathname === "/v1/models") return reply(res, 200, actions.models());
+      if (req.method === "POST" && url.pathname === "/v1/model") {
+        const { sessionId, provider, id } = await jsonBody(req);
+        if (closed) return reply(res, 410);
+        if (typeof sessionId !== "string" || !sessionId || typeof provider !== "string" || !provider || typeof id !== "string" || !id) {
+          throw new RequestError(400, "需要会话、提供商和模型编号");
+        }
+        await actions.selectModel(sessionId, provider, id);
+        return reply(res, 200);
       }
       if (req.method === "POST" && url.pathname === "/v1/message") {
         const body = await messageBody(req);

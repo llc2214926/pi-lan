@@ -250,9 +250,25 @@ final class SessionStore: ObservableObject {
     func setDeliverMode(_ mode: DeliverMode, for id: UUID) {
         if let index = sessions.firstIndex(where: { $0.id == id }) { sessions[index].deliverMode = mode }
     }
+    func selectModel(_ model: ModelItem, for item: PairedSession) async throws {
+        func connectionIndex() -> Int? {
+            sessions.firstIndex { $0.id == item.id && $0.client === item.client && $0.online && $0.snapshot.id == item.snapshot.id }
+        }
+        guard screen == .chat, activeSessionID == item.id, let index = connectionIndex(), !sessions[index].submitting,
+              sessions[index].draft == item.draft, modelQuery(item.draft) != nil else { throw CancellationError() }
+        sessions[index].submitting = true; sessions[index].notice = ""
+        defer { if let index = connectionIndex() { sessions[index].submitting = false } }
+        try await item.client.selectModel(model, for: item.snapshot.id)
+        guard let index = connectionIndex() else { return }
+        if sessions[index].draft == item.draft { sessions[index].draft = "" }
+        sessions[index].notice = "已选择模型：\(model.reference)"
+    }
+
     func submit(_ id: UUID, stop: Bool = false) async {
         guard let index = sessions.firstIndex(where: { $0.id == id && $0.online && !$0.submitting }) else { return }
         let item = sessions[index], text = item.draft
+        // The split composer opens the same picker; never send its command as a prompt.
+        if !stop, modelQuery(text) != nil { select(id); screen = .chat; return }
         sessions[index].submitting = true; sessions[index].notice = ""
         do {
             if stop { try await item.client.abort() }

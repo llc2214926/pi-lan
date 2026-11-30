@@ -1,5 +1,29 @@
 import Foundation
 
+struct ModelItem: Decodable, Hashable {
+    let provider, id, name: String
+    var reference: String { "\(provider)/\(id)" }
+    // Display names may change when the registry refreshes; the selection key does not.
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.provider == rhs.provider && lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(provider); hasher.combine(id) }
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || reference.localizedCaseInsensitiveContains(query)
+            || name.localizedCaseInsensitiveContains(query)
+    }
+}
+
+struct ModelDirectory: Decodable { let id: String; let models: [ModelItem] }
+struct ModelPickerState: Decodable { let current: ModelItem? }
+
+/// An exact command token, not a prefix of other commands such as /model-status.
+func modelQuery(_ draft: String) -> String? {
+    let command = "/model"
+    guard draft.hasPrefix(command) else { return nil }
+    let rest = draft.dropFirst(command.count)
+    guard rest.isEmpty || rest.first?.isWhitespace == true else { return nil }
+    return rest.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 struct CommandItem: Decodable, Equatable {
     let name, description: String
     let argumentHint, source: String?
