@@ -1,10 +1,52 @@
 import SwiftUI
+import UIKit
 
 typealias ViewState<Value> = SwiftUI.State<Value>
 
 @main
 struct PiLANApp: App {
-    var body: some Scene { WindowGroup { MainView() } }
+    var body: some Scene {
+        WindowGroup { MainView().background(KeyboardDismissTap().allowsHitTesting(false)) }
+    }
+}
+
+// Observe the window so the same tap works in sheets without covering buttons or scroll views.
+private struct KeyboardDismissTap: UIViewRepresentable {
+    func makeUIView(context: Context) -> Host { Host() }
+    func updateUIView(_ view: Host, context: Context) {}
+
+    final class Host: UIView, UIGestureRecognizerDelegate {
+        private lazy var tap: UITapGestureRecognizer = {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
+            tap.delegate = self
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesEnded = false
+            return tap
+        }()
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            tap.view?.removeGestureRecognizer(tap)
+            window?.addGestureRecognizer(tap)
+        }
+
+        @objc private func dismissKeyboard() {
+            // Finish the control's tap before keyboard dismissal can move its sheet.
+            DispatchQueue.main.async { [weak window] in window?.endEditing(true) }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var view = touch.view
+            while let current = view {
+                if current is UITextField || (current as? UITextView)?.isEditable == true { return false }
+                view = current.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+    }
 }
 
 struct MainView: View {

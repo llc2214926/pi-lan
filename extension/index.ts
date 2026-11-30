@@ -8,13 +8,13 @@ import { observeDock } from "./dock.ts";
 import { renderQrHalfBlocks } from "./qr.ts";
 
 type Message = MessageEndEvent["message"];
-type Block = { type: string; text?: string; name?: string };
+type Block = { type: string; text?: string };
 
 function visibleText(content: string | readonly Block[]) {
   if (typeof content === "string") return content;
+  // Tool calls already have running/result rows; they are not assistant text.
   return content.map(b => {
     if (b.type === "text") return b.text;
-    if (b.type === "toolCall") return `→ ${b.name}`;
     return b.type === "image" ? "[图片]" : "";
   }).filter(Boolean).join("\n");
 }
@@ -27,8 +27,12 @@ function messageLine(id: string, m: Message): Line | null {
     case "user": return line(id, "user", visibleText(m.content), { time: m.timestamp });
     case "assistant": {
       const failed = m.stopReason === "error";
-      const fallback = failed ? "[模型出错]" : "";
-      return line(id, "assistant", visibleText(m.content) || (m.stopReason === "aborted" ? "[已停止]" : fallback),
+      let text = visibleText(m.content);
+      if (!text.trim()) {
+        if (!failed && m.stopReason !== "aborted") return null;
+        text = failed ? "[模型出错]" : "[已停止]";
+      }
+      return line(id, "assistant", text,
         { time: m.timestamp, state: failed ? "error" : undefined });
     }
     case "toolResult": return line(id, "tool", `${m.toolName} · ${m.isError ? "失败" : "完成"}\n${visibleText(m.content)}`,
@@ -109,7 +113,7 @@ export default function (pi: ExtensionAPI) {
   const activeTools = new Map<string, Line>();
   let dock: ReturnType<typeof observeDock> | undefined;
   let revision = 0, generation = 0, paired = false;
-  let overlay: AbortController | undefined;
+  let dialog: AbortController | undefined;
   pi.on("session_start", (_e, ctx) => {
     dock?.dispose();
     dock = ctx.mode === "tui" ? observeDock(ctx.ui, ctx.sessionManager.getSessionId()) : undefined;
@@ -127,7 +131,7 @@ export default function (pi: ExtensionAPI) {
   function close() {
     generation++;
     share?.close(); share = undefined; live = undefined; paired = false; activeTools.clear();
-    overlay?.abort(); overlay = undefined;
+    dialog?.abort(); dialog = undefined;
   }
   pi.on("session_shutdown", () => { close(); dock?.dispose(); dock = undefined; });
 
@@ -138,12 +142,24 @@ export default function (pi: ExtensionAPI) {
       if (arg === "off") { close(); ctx.ui.setStatus("pi-lan", undefined); ctx.ui.notify("局域网共享已关闭", "info"); return; }
       if (!share) {
         const options = interfaces();
-        const nic = options.find(n => n.address === arg || (!arg && options.length === 1));
-        if (!nic) {
-          ctx.ui.notify(options.length ? `请指定手机同网段的地址：\n${options.map(n => `/lan ${n.address} (${n.name})`).join("\n")}` : "没有可用的局域网 IPv4，请先连接 Wi-Fi 或以太网。", "warning");
+        const labels = options.map(n => `${n.address} (${n.name})`);
+        let nic = options.find(n => n.address === arg || (!arg && options.length === 1));
+        const canChoose = !arg && options.length > 1 && ctx.hasUI;
+        if (!nic && !canChoose) {
+          ctx.ui.notify(labels.length ? `请指定手机同网段的地址：\n${labels.map(label => `/lan ${label}`).join("\n")}` : "没有可用的局域网 IPv4，请先连接 Wi-Fi 或以太网。", "warning");
           return;
         }
         const current = ++generation;
+        dialog?.abort();
+        if (!nic) {
+          const picker = new AbortController(); dialog = picker;
+          try {
+            const choice = await ctx.ui.select("选择与手机同网段的本机地址", labels, { signal: picker.signal });
+            if (choice === undefined || current !== generation) return;
+            nic = options[labels.indexOf(choice)];
+            if (!nic) return;
+          } finally { if (dialog === picker) dialog = undefined; }
+        }
         const name = () => pi.getSessionName() || basename(ctx.cwd) || "Pi 会话";
         const branch = gitBranch(ctx.cwd), host = hostname();
         const cwd = ctx.cwd.startsWith(`${homedir()}/`) ? `~${ctx.cwd.slice(homedir().length)}` : ctx.cwd;
@@ -162,7 +178,7 @@ export default function (pi: ExtensionAPI) {
             onPair: () => {
               if (current !== generation) return;
               if (!paired) ctx.ui.setStatus("pi-lan", "iPhone 已连接 · /lan off");
-              paired = true; overlay?.abort();
+              paired = true; dialog?.abort();
             },
           });
           if (current !== generation) { next.close(); return; }
@@ -173,10 +189,10 @@ export default function (pi: ExtensionAPI) {
         }
       }
       if (!paired) ctx.ui.setStatus("pi-lan", "iPhone 等待扫码 · /lan off");
-      overlay?.abort();
-      const shown = new AbortController(); overlay = shown;
+      dialog?.abort();
+      const shown = new AbortController(); dialog = shown;
       try { await showPairing(ctx, share.link, shown.signal); }
-      finally { if (overlay === shown) overlay = undefined; }
+      finally { if (dialog === shown) dialog = undefined; }
     },
   });
 }
