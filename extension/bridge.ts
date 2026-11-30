@@ -6,6 +6,7 @@ import { isIPv4, Socket } from "node:net";
 import type { CommandSnapshot } from "./commands.ts";
 import type { DockFields } from "./dock.ts";
 import { networkInterfaces } from "node:os";
+import { finished } from "node:stream/promises";
 
 export type Interface = { name: string; address: string; netmask: string };
 export function interfaces(): Interface[] {
@@ -30,11 +31,14 @@ export type Line = { id: string; role: string; text: string; time?: number; tool
 export type ModelItem = { provider: string; id: string; name: string };
 export type Snapshot = DockFields & Partial<Pick<CommandSnapshot, "commandsRev" | "commandMenu">> & {
   id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null;
-  modelPicker?: { current?: ModelItem };
+  nativeInput?: boolean; modelPicker?: { current?: ModelItem };
   host?: string; cwd?: string; branch?: string; model?: string; tokens?: number; percent?: number; activeTools?: Line[];
 };
 
 export type DeliverMode = "steer" | "followUp";
+
+export type NativeInput = { sessionId: string; text: string; deliverAs: DeliverMode; commandOnly: boolean };
+export type PreparedInput = { kind: "command" | "message"; run(): void | Promise<void> };
 
 type Actions = {
   revision(): string;
@@ -43,6 +47,7 @@ type Actions = {
   commands?(): ({ id: string } & CommandSnapshot) | undefined;
   models(): { id: string; models: ModelItem[] };
   selectModel(sessionId: string, provider: string, id: string): Promise<void>;
+  input(input: NativeInput): PreparedInput;
   message(text: string, deliverAs?: DeliverMode): void;
   abort(): void;
   onPair?(): void;
@@ -70,8 +75,7 @@ async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> 
   return body as Record<string, unknown>;
 }
 
-async function messageBody(req: IncomingMessage): Promise<{ id: string; text: string; deliverAs?: DeliverMode }> {
-  const body = await jsonBody(req);
+function messageBody(body: Record<string, unknown>): { id: string; text: string; deliverAs?: DeliverMode } {
   if (typeof body.id !== "string" || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(body.id) ||
       typeof body.text !== "string" || !body.text.trim()) throw new RequestError(400, "需要消息编号和非空文本");
   if (Buffer.byteLength(body.text) > 32768) throw new RequestError(413, "消息超过 32 KiB");
@@ -90,7 +94,7 @@ export async function startBridge(nic: Interface, actions: Actions) {
     "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "keyUsage=critical,digitalSignature"], { input: key, stdio: ["pipe", "pipe", "pipe"], timeout: 5000 });
   const pin = createHash("sha256").update(new X509Certificate(cert).raw).digest("base64url");
   const sockets = new Set<Socket>();
-  const accepted = new Set<string>();
+  const accepted = new Map<string, PreparedInput["kind"]>();
   let closed = false;
 
   const server = createServer({ key, cert, minVersion: "TLSv1.2", handshakeTimeout: 6000,
@@ -137,20 +141,35 @@ export async function startBridge(nic: Interface, actions: Actions) {
         await actions.selectModel(sessionId, provider, id);
         return reply(res, 200);
       }
-      if (req.method === "POST" && url.pathname === "/v1/message") {
-        const body = await messageBody(req);
+      const native = url.pathname === "/v1/input";
+      if (req.method === "POST" && (native || url.pathname === "/v1/message")) {
+        const body = await jsonBody(req), { id, text, deliverAs = "steer" } = messageBody(body);
         if (closed) return reply(res, 410);
-        if (!accepted.has(body.id)) {
-          actions.message(body.text, body.deliverAs);
-          accepted.add(body.id);
-          if (accepted.size > 256) accepted.delete(accepted.values().next().value!);
-        }
-        return reply(res, 202);
+        const prior = accepted.get(id);
+        if (prior) return reply(res, 202, native ? { kind: prior } : undefined);
+        let input: PreparedInput | undefined;
+        if (native) {
+          const { sessionId, commandOnly = false } = body;
+          if (typeof sessionId !== "string" || !sessionId || typeof commandOnly !== "boolean") throw new RequestError(400, "无效的会话或命令请求");
+          input = actions.input({ sessionId, text, deliverAs, commandOnly });
+        } else actions.message(text, deliverAs); // Legacy clients send literal messages only.
+        const kind = input?.kind ?? "message";
+        accepted.set(id, kind);
+        if (accepted.size > 256) accepted.delete(accepted.keys().next().value!);
+        if (!input) return reply(res, 202);
+        // /new, /reload and even extension commands can revoke this very connection.
+        const flushed = finished(res, { cleanup: true });
+        reply(res, 202, { kind });
+        // A lost receipt doesn't cancel an accepted input; a retry of the same ID must not run it twice.
+        await flushed.catch(() => {});
+        if (!closed) await input.run();
+        return;
       }
       if (req.method === "POST" && url.pathname === "/v1/abort") { actions.abort(); return reply(res, 202); }
       return reply(res, 404, { error: "没有这个操作" });
     } catch (e) {
-      if (!res.destroyed) reply(res, e instanceof RequestError ? e.status : 500, { error: e instanceof RequestError ? e.message : "会话操作失败" });
+      if (res.headersSent) { if (!closed) console.error("[pi-lan] Pi 提交失败：", e); }
+      else if (!res.destroyed) reply(res, e instanceof RequestError ? e.status : 500, { error: e instanceof RequestError ? e.message : "会话操作失败" });
     }
   });
   server.maxConnections = 24;

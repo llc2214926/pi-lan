@@ -15,12 +15,15 @@ struct ModelItem: Decodable, Hashable {
 struct ModelDirectory: Decodable { let id: String; let models: [ModelItem] }
 struct ModelPickerState: Decodable { let current: ModelItem? }
 
+enum InputKind: String, Decodable { case command, message }
+struct InputReceipt: Decodable { let kind: InputKind }
+
 /// An exact command token, not a prefix of other commands such as /model-status.
 func modelQuery(_ draft: String) -> String? {
-    let command = "/model"
-    guard draft.hasPrefix(command) else { return nil }
-    let rest = draft.dropFirst(command.count)
-    guard rest.isEmpty || rest.first?.isWhitespace == true else { return nil }
+    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines), command = "/model"
+    guard text.hasPrefix(command) else { return nil }
+    let rest = text.dropFirst(command.count)
+    guard rest.isEmpty || rest.first == " " else { return nil }
     return rest.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 

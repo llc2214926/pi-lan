@@ -268,14 +268,14 @@ struct SessionView: View {
         }
     }
 
-    private func pickCommand(_ cmd: CommandItem) {
-        guard let current = store.activeSession, current.id == item.id, current.client === item.client,
-              let rev = current.commandsRev, rev == item.commandsRev, !cmd.name.isEmpty, commandQuery("/" + cmd.name) != nil else { return }
-        draft.wrappedValue = "/\(cmd.name) "; draftFocused = true
+    private func pickCommand(_ cmd: CommandItem, fill: Bool) {
+        let editArgs = fill || cmd.name == "model"
+        guard store.stageCommand(cmd.name, for: item, editArgs: editArgs) else { return }
+        if editArgs { draftFocused = true } else { submit(stop: false, picked: cmd.name) }
     }
-    private func submit(stop: Bool) {
+    private func submit(stop: Bool, picked: String? = nil) {
         notice = ""; draftFocused = false
-        Task { await store.submit(item.id, stop: stop) }
+        Task { await store.submit(item.id, stop: stop, picked: picked) }
     }
 }
 
@@ -356,7 +356,7 @@ private struct CommandPopup: View {
     let items: [CommandItem]
     let mirror: CommandMenu?
     let theme: TUITheme
-    let pick: (CommandItem) -> Void
+    let pick: (CommandItem, Bool) -> Void
     @ViewState private var firstVisible: Int?
 
     var body: some View {
@@ -366,25 +366,30 @@ private struct CommandPopup: View {
                 LazyVStack(spacing: 0) {
                     ForEach(items.indices, id: \.self) { index in
                         let cmd = items[index], active = selected == (mirror?.offset ?? 0) + index
-                        Button { pick(cmd) } label: {
-                            HStack(spacing: 6) {
-                                Text(active ? "→" : " ").frame(width: 12)
-                                Text(verbatim: cmd.name).fontWeight(active ? .bold : .medium)
-                                    .frame(width: 104, alignment: .leading)
-                                Text(verbatim: cmd.detail).foregroundStyle(active ? theme.accent : theme.muted)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }.lineLimit(1).padding(.horizontal, 6).frame(height: 44).contentShape(Rectangle())
-                                .foregroundStyle(active ? theme.accent : theme.text)
-                                .background(active ? theme.accentDim : .clear, in: RoundedRectangle(cornerRadius: 5))
-                        }.buttonStyle(.plain).id(index).accessibilityIdentifier("command-\(cmd.name)")
-                            .accessibilityLabel("\(cmd.name)，\(cmd.detail)").accessibilityAddTraits(active ? .isSelected : [])
+                        HStack(spacing: 0) {
+                            Button { pick(cmd, false) } label: {
+                                HStack(spacing: 6) {
+                                    Text(active ? "→" : " ").frame(width: 12)
+                                    Text(verbatim: cmd.name).fontWeight(active ? .bold : .medium)
+                                        .frame(width: 104, alignment: .leading)
+                                    Text(verbatim: cmd.detail).foregroundStyle(active ? theme.accent : theme.muted)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }.lineLimit(1).padding(.horizontal, 6).frame(height: 44).contentShape(Rectangle())
+                            }.accessibilityIdentifier("command-\(cmd.name)")
+                                .accessibilityLabel("执行 /\(cmd.name)，\(cmd.detail)").accessibilityAddTraits(active ? .isSelected : [])
+                            Button { pick(cmd, true) } label: {
+                                Text("填参").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                            }.foregroundStyle(theme.accent).accessibilityLabel("填入 /\(cmd.name) 并编辑参数")
+                                .accessibilityIdentifier("fillCommand-\(cmd.name)")
+                        }.buttonStyle(.plain).foregroundStyle(active ? theme.accent : theme.text)
+                            .background(active ? theme.accentDim : .clear, in: RoundedRectangle(cornerRadius: 5)).id(index)
                     }
                 }.scrollTargetLayout()
             }.scrollPosition(id: $firstVisible, anchor: .top).frame(height: CGFloat(min(5, items.count)) * 44)
             HStack {
                 Text("(\(selected + 1)/\(mirror?.total ?? items.count))").accessibilityIdentifier("commandCount")
                 Spacer()
-                Text(mirror.map { "电脑 \($0.prefix) · 点选填入" } ?? "本会话命令 · 点选填入").foregroundStyle(theme.green)
+                Text((mirror.map { "电脑 \($0.prefix)" } ?? "本会话命令") + " · 点命令执行，填参后发送").foregroundStyle(theme.green)
             }.font(.system(size: 10, design: .monospaced)).foregroundStyle(theme.dim).padding(.horizontal, 6).padding(.top, 3)
         }.font(.system(size: 11.5, design: .monospaced)).padding(5).background(theme.bgDeep)
             .overlay(alignment: .top) { Color(hex: 0xd46a43).frame(height: 1) }
@@ -431,7 +436,7 @@ private struct BroadcastForm: View {
         sending = true
         var failed: [String] = []
         for target in selected {
-            do { try await target.client.send(message, id: UUID(), deliverAs: target.deliverMode) }
+            do { try await target.client.send(message, id: UUID(), to: target.snapshot, deliverAs: target.deliverMode) }
             catch { failed.append(target.name) }
         }
         let result = "已送达 \(selected.count - failed.count)/\(selected.count) 个会话。"

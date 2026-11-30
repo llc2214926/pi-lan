@@ -1,26 +1,50 @@
-import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { stripTerminalSequences, type AutocompleteItem, type AutocompleteProvider, type TUI } from "@earendil-works/pi-tui";
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences, type AutocompleteItem, type AutocompleteProvider, type EditorComponent, type TUI } from "@earendil-works/pi-tui";
+import { RequestError, type NativeInput, type PreparedInput } from "./bridge.ts";
 
 export type CommandItem = { name: string; description: string; argumentHint?: string; source?: string };
 type CommandMenu = { prefix: string; items: CommandItem[]; offset: number; selectedIndex: number; total: number };
 export type CommandSnapshot = { commandsRev: number; commands: CommandItem[]; commandMenu: CommandMenu | null };
 
-// Pi 1.7 exposes a provider hook, but no public selection getter on Editor. Keep the read-only
-// adapter here; a different editor can still serve the directory without mirroring a menu.
-type MenuEditor = {
+// InteractiveMode.setupEditorSubmitHandler handles these before AgentSession.prompt().
+// Pi 1.7 doesn't expose its TUI dispatcher or its argument rules through pi.getCommands().
+const tuiExact = new Set("settings scoped-models share copy session changelog hotkeys fork clone tree trust logout new reload debug arminsayshi dementedelves resume quit".split(" "));
+const tuiWithArgs = new Set("model thinking export import bug name login compact".split(" "));
+
+export function prepareInput(pi: ExtensionAPI, commands: ReturnType<typeof observeCommands> | undefined,
+  { text: raw, deliverAs, commandOnly }: NativeInput): PreparedInput {
+  const text = raw.trim(), slash = text.startsWith("/");
+  let resource = false;
+  if (slash) {
+    const space = text.indexOf(" "), name = text.slice(1, space < 0 ? undefined : space);
+    if ((space < 0 && tuiExact.has(name)) || tuiWithArgs.has(name)) {
+      if (!commands) throw new RequestError(422, "此命令需要电脑上的 Pi 交互终端，未作为消息发送");
+      return { kind: "command", run: commands.builtin(text, name, commandOnly) };
+    }
+    // Extension/skill invocations split on the first ASCII space; templates also accept e.g. a newline.
+    const template = /^\/(\S+)/u.exec(text)?.[1];
+    resource = pi.getCommands().some(c => c.name === (c.source === "prompt" ? template : name));
+  }
+  if (commandOnly && !resource) throw new RequestError(422, "此命令或参数形式在当前会话不可用，未作为消息发送");
+  return { kind: resource ? "command" : "message", run: () => pi.sendUserMessage(slash ? text : raw,
+    { deliverAs, expandPromptTemplates: true }) };
+}
+
+// Pi exposes a provider hook, but no public selection getter on Editor.
+type MenuEditor = Partial<Pick<EditorComponent, "onSubmit" | "getText">> & {
   autocompleteProvider?: AutocompleteProvider; autocompleteState?: string; autocompletePrefix?: string;
   getCursor?(): { line: number; col: number };
   getLines?(): string[];
   autocompleteList?: { filteredItems: AutocompleteItem[]; selectedIndex: number; getVisibleRange(): { startIndex: number; endIndex: number } };
 };
-const namePattern = /^[^\s/\x00-\x1f\x7f-\x9f]{1,256}$/u;
-const clean = (s: string) => stripTerminalSequences(s).split(/[\r\n]/, 1)[0].replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim().slice(0, 512);
+const namePattern = /^[^\s/\p{Cc}]{1,256}$/u;
+const clean = (s: string) => stripTerminalSequences(s).split(/[\r\n]/, 1)[0].replace(/\p{Cc}/gu, " ").trim().slice(0, 512);
 
-function directoryItem(item: AutocompleteItem, hint?: string): CommandItem[] {
+function directoryItem(item: AutocompleteItem, argumentHint?: string): CommandItem[] {
   if (typeof item?.value !== "string" || !namePattern.test(item.value)) return [];
   let description = clean(item.description ?? "");
   // Wrappers may expose only Pi's formatted suggestion instead of the original SlashCommand.
-  hint ??= /^(<[^>]+>)(?: — |$)/.exec(description)?.[1];
+  const hint = argumentHint ?? /^(<[^>]+>)(?: — |$)/.exec(description)?.[1];
   if (hint && (description === hint || description.startsWith(`${hint} — `))) description = description.slice(hint.length).replace(/^ — /, "");
   const tag = /^\[([upt](?::[^\]\s]+)?)\](?: |$)/.exec(description);
   return [{ name: item.value, description: description.slice(tag?.[0].length ?? 0), ...(hint && { argumentHint: hint }), ...(tag && { source: tag[1] }) }];
@@ -78,8 +102,24 @@ export function observeCommands(ui: ExtensionUIContext) {
       const host = tui as TUI & { getFocusedComponent?(): MenuEditor | undefined };
       focused = () => host.getFocusedComponent?.();
       const editor = focused(); // The pairing factory runs before its overlay takes focus.
-      if (editor?.autocompleteProvider) main = editor;
+      if (!main && editor?.autocompleteProvider) main = editor;
       refresh();
+    },
+    builtin(text: string, name: string, fromMenu: boolean) {
+      refresh();
+      const editor = focused?.();
+      if (!editor || editor !== main || !editor.onSubmit || !editor.getText) {
+        throw new RequestError(409, "电脑的 Pi 主输入框不可用，请先关闭电脑上的弹窗");
+      }
+      // Native built-ins can clear the editor. Only consume an empty draft or this exact mirrored completion.
+      const draft = editor.getText();
+      if (draft) {
+        const mirrored = fromMenu ? menu(editor, known) : null;
+        if (mirrored?.prefix !== draft || !mirrored.items.some(c => c.name === name)) {
+          throw new RequestError(409, "电脑输入框有未提交的草稿，请先在电脑处理；命令未执行");
+        }
+      }
+      return editor.onSubmit.bind(editor, text);
     },
     read(): CommandSnapshot | undefined {
       try {

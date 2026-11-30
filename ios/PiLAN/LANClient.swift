@@ -73,6 +73,7 @@ struct Snapshot: Decodable {
     let host, cwd, branch, model: String?
     let tokens: Int?
     let percent: Double?
+    var nativeInput: Bool?
     var modelPicker: ModelPickerState?
     var commandsRev: Int?
     var commandMenu: CommandMenu?
@@ -197,6 +198,10 @@ final class LANClient {
         switch status {
         case 200, 202, 304: return
         case 401, 410: throw LANFailure("配对已失效，请在电脑重新执行 /lan 并扫码。")
+        case 404 where path == "input": throw LANFailure("电脑扩展不支持命令提交，请更新扩展并重新配对。")
+        case 409 where path == "input", 422 where path == "input":
+            let reason = try? JSONDecoder().decode([String: String].self, from: data)
+            throw LANFailure(reason?["error"] ?? "未能提交命令。")
         case 409 where path == "model": throw LANFailure("原会话已更换，请重新扫码。")
         case 422 where path == "model":
             let reason = try? JSONDecoder().decode([String: String].self, from: data)
@@ -238,11 +243,22 @@ final class LANClient {
         }
         return (try JSONDecoder().decode(Snapshot.self, from: data), nextTag)
     }
-    func send(_ text: String, id: UUID, deliverAs: DeliverMode = .steer) async throws {
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw LANFailure("不能发送空消息。") }
+    @discardableResult
+    func send(_ text: String, id: UUID, to snapshot: Snapshot, deliverAs: DeliverMode, commandOnly: Bool = false) async throws -> InputKind {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw LANFailure("不能发送空消息。") }
         guard text.utf8.count <= 32768 else { throw LANFailure("每条消息最多 32 KiB，请分开发送。") }
-        let body = try JSONEncoder().encode(["text": text, "id": id.uuidString, "deliverAs": deliverAs.rawValue])
-        _ = try await request("message", method: "POST", body: body)
+        guard snapshot.nativeInput == true else {
+            guard !commandOnly, !trimmed.hasPrefix("/") else { throw LANFailure("电脑扩展不支持命令提交，请更新扩展并重新配对；未作为消息发送。") }
+            let body = try JSONEncoder().encode(["text": text, "id": id.uuidString, "deliverAs": deliverAs.rawValue])
+            _ = try await request("message", method: "POST", body: body)
+            return .message
+        }
+        struct Input: Encodable { let id, sessionId, text, deliverAs: String; let commandOnly: Bool }
+        let body = try JSONEncoder().encode(Input(id: id.uuidString, sessionId: snapshot.id, text: text,
+                                                  deliverAs: deliverAs.rawValue, commandOnly: commandOnly))
+        let (data, _) = try await request("input", method: "POST", body: body)
+        return try JSONDecoder().decode(InputReceipt.self, from: data).kind
     }
     func abort() async throws { _ = try await request("abort", method: "POST") }
 }

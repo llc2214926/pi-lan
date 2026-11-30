@@ -3,7 +3,7 @@ import { homedir, hostname } from "node:os";
 import { execFileSync } from "node:child_process";
 import { VERSION, type ExtensionAPI, type ExtensionContext, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
 import { interfaces, RequestError, startBridge, type Line, type ModelItem } from "./bridge.ts";
-import { observeCommands } from "./commands.ts";
+import { observeCommands, prepareInput } from "./commands.ts";
 import { observeDock } from "./dock.ts";
 import { showPairing } from "./pairing.ts";
 
@@ -155,9 +155,14 @@ export default function (pi: ExtensionAPI) {
             snapshot: before => {
               const usage = ctx.getContextUsage?.();
               return { id: ctx.sessionManager.getSessionId(), name: name(), busy: !ctx.isIdle(), host, cwd, branch,
+                nativeInput: before === null || undefined,
                 modelPicker: before === null ? { current: ctx.model && modelItem(ctx.model) } : undefined,
                 model: [ctx.model?.id, ctx.thinkingLevel].filter(Boolean).join(" · "), tokens: usage?.tokens ?? undefined, percent: usage?.percent ?? undefined,
                 ...page(ctx, before), live: !before && live ? messageLine("stream", live) : null, activeTools: before ? [] : [...activeTools.values()] };
+            },
+            input: submission => {
+              if (submission.sessionId !== ctx.sessionManager.getSessionId()) throw new RequestError(409, "会话已更换，请重新扫码");
+              return prepareInput(pi, commands, submission);
             },
             message: (text, deliverAs = "steer") => pi.sendUserMessage(text, { deliverAs, expandPromptTemplates: false }),
             abort: () => { if (!ctx.isIdle()) ctx.abort(); },

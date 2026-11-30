@@ -69,7 +69,13 @@ struct PairedSession: Identifiable {
     var unread = false
     var manualDisconnect = false
     var disconnectReason: String?
-    var draft = ""
+    // A menu selection stays a command while editing its arguments, including on retry.
+    var menuCommand: String?
+    var draft = "" {
+        didSet {
+            if let menuCommand, draft.split(maxSplits: 1, whereSeparator: \.isWhitespace).first != "/\(menuCommand)" { self.menuCommand = nil }
+        }
+    }
     var pending: (text: String, id: UUID)?
     var submitting = false
     var notice = ""
@@ -243,6 +249,15 @@ final class SessionStore: ObservableObject {
             if let index = self.sessions.firstIndex(where: { $0.id == id }) { self.sessions[index].draft = text }
         })
     }
+    func stageCommand(_ name: String, for item: PairedSession, editArgs: Bool) -> Bool {
+        guard screen == .chat, activeSessionID == item.id, let rev = item.commandsRev,
+              !name.isEmpty, commandQuery("/" + name) != nil, let index = sessions.firstIndex(where: {
+                  $0.id == item.id && $0.client === item.client && $0.commandsRev == rev && !$0.submitting && $0.draft == item.draft
+              }) else { return false }
+        sessions[index].draft = "/\(name)" + (editArgs ? " " : "")
+        sessions[index].menuCommand = name
+        return true
+    }
     func toggleSegment(_ segment: String, in id: UUID) {
         guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
         if !sessions[index].expandedSegments.insert(segment).inserted { sessions[index].expandedSegments.remove(segment) }
@@ -264,25 +279,28 @@ final class SessionStore: ObservableObject {
         sessions[index].notice = "已选择模型：\(model.reference)"
     }
 
-    func submit(_ id: UUID, stop: Bool = false) async {
+    func submit(_ id: UUID, stop: Bool = false, picked: String? = nil) async {
         guard let index = sessions.firstIndex(where: { $0.id == id && $0.online && !$0.submitting }) else { return }
         let item = sessions[index], text = item.draft
+        if let picked, text != "/\(picked)" { return } // A later edit must not be submitted by the menu tap.
         // The split composer opens the same picker; never send its command as a prompt.
         if !stop, modelQuery(text) != nil { select(id); screen = .chat; return }
         sessions[index].submitting = true; sessions[index].notice = ""
         do {
-            if stop { try await item.client.abort() }
+            let result: String
+            if stop { try await item.client.abort(); result = "已请求停止本轮。" }
             else {
                 let key = item.pending.flatMap { $0.text == text ? $0.id : nil } ?? UUID()
                 sessions[index].pending = (text, key)
-                try await item.client.send(text, id: key, deliverAs: item.deliverMode)
+                let kind = try await item.client.send(text, id: key, to: item.snapshot, deliverAs: item.deliverMode, commandOnly: item.menuCommand != nil)
+                result = kind == .command ? "命令已提交给 Pi。若需选择或确认，请在电脑上操作。" : "已交给电脑上的 Pi。"
             }
             guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.online && $0.client === item.client }) else { return }
             if !stop {
                 if sessions[currentIndex].draft == text { sessions[currentIndex].draft = "" }
                 sessions[currentIndex].pending = nil
             }
-            sessions[currentIndex].submitting = false; sessions[currentIndex].notice = stop ? "已请求停止本轮。" : "已交给电脑上的 Pi。"
+            sessions[currentIndex].submitting = false; sessions[currentIndex].notice = result
         } catch {
             guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.online && $0.client === item.client }) else { return }
             sessions[currentIndex].submitting = false; sessions[currentIndex].notice = "\(error.localizedDescription) 可核对会话后重试。"
