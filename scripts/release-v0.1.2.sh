@@ -9,6 +9,7 @@ TAG="v0.1.2"
 VERSION="0.1.2"
 BUILD="6"
 FEATURE_COMMIT="60b4cb70c6a807baf0b08908b4562f0d4732aec8"
+RELEASE_SCRIPT_COMMIT="1976ffc59bc68bc460a7a8423fcade06285d4260"
 ARTIFACT="dist/PiLAN-$VERSION-build$BUILD-unsigned.ipa"
 MODE="${1:-build}"
 
@@ -19,7 +20,8 @@ case "$MODE" in build|--build-only) PUBLISH=0 ;; --publish) PUBLISH=1 ;; *) fail
 [[ "$(git branch --show-current)" == master ]] || fail '请在 master 分支执行。'
 [[ -z "$(git status --porcelain --untracked-files=all)" ]] || fail '工作区必须干净；先提交或处理现有改动。'
 [[ "$(git remote get-url --push origin)" == "$REMOTE" ]] || fail 'origin 不是预期的 GitHub 仓库。'
-[[ "$(git rev-parse HEAD^)" == "$FEATURE_COMMIT" ]] || fail '请在选择同步功能提交上直接添加该发布脚本后再运行。'
+HEAD_PARENT="$(git rev-parse HEAD^)"
+[[ "$HEAD_PARENT" == "$FEATURE_COMMIT" || ( "$HEAD_PARENT" == "$RELEASE_SCRIPT_COMMIT" && "$(git rev-parse "$HEAD_PARENT^")" == "$FEATURE_COMMIT" ) ]] || fail '请在选择同步功能提交上直接添加该发布脚本后再运行。'
 
 python3 - "$VERSION" "$BUILD" <<'PY'
 import pathlib, re, sys
@@ -135,7 +137,7 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   printf '该版本已发布，附件与本机构建一致：https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
   exit 0
 fi
-read -r -p "将推送 master 并创建 GitHub Release $TAG（不覆盖现有发布）。继续？[y/N] " confirm
+read -r -p "将推送 master 并创建 GitHub Release ${TAG}（不覆盖现有发布）。继续？[y/N] " confirm
 [[ "$confirm" == y || "$confirm" == Y ]] || { printf '已取消发布；构建文件保留在 %s。\n' "$ARTIFACT"; exit 0; }
 
 if [[ -z "$LOCAL_TAG" ]]; then git tag -a "$TAG" -m "Pi LAN $VERSION"; fi
