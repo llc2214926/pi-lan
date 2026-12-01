@@ -306,11 +306,11 @@ struct SplitView: View {
                             TextField("发给 \(item.name)…", text: store.draft(for: id))
                                 .accessibilityIdentifier("paneDraft-\(item.index)")
                                 .onSubmit { Task { await store.submit(id) } }
-                            Chip(item.bridgeReceivedDraft ? "新草稿" : modelQuery(item.draft) == nil ? "发" : "选模型", theme.accent) {
-                                if item.bridgeReceivedDraft { store.draft(for: id).wrappedValue = "" }
-                                else { Task { await store.submit(id) } }
+                            Chip(modelQuery(item.draft) == nil ? "发" : "选模型", theme.accent) {
+                                Task { await store.submit(id) }
                             }
-                                .disabled(item.submitting || item.draft.isEmpty).accessibilityIdentifier("paneSend-\(item.index)")
+                                .disabled(item.submitting || item.draft.isEmpty)
+                                .accessibilityIdentifier("paneSend-\(item.index)")
                         }.padding(6).background(theme.bg)
                     }.panel(theme.surface, store.activeSessionID == id ? theme.accent : theme.border)
                         .simultaneousGesture(TapGesture().onEnded { store.select(id) })

@@ -84,15 +84,17 @@ struct PairedSession: Identifiable {
     var questionPages: [String: Int] = [:]
     var selectedQuestionnaireID: String?
     var questionSubmissions: [String: [QuestionSubmission]] = [:]
-    var completedQuestionnaires: [Questionnaire] = []
     var snapshot: Snapshot {
         didSet {
             if !snapshot.sameSession(as: oldValue) || snapshot.commandsRev != oldValue.commandsRev { commandDirectory = nil }
             guard snapshot.sameSession(as: oldValue) else {
                 expandedSegments.removeAll(); questionDrafts.removeAll(); questionPages.removeAll()
-                selectedQuestionnaireID = nil; questionSubmissions.removeAll(); completedQuestionnaires.removeAll(); return
+                selectedQuestionnaireID = nil
+                questionSubmissions.removeAll()
+                return
             }
-            if snapshot.questionnaires != oldValue.questionnaires || (snapshot.questionnairesRev == nil) != (oldValue.questionnairesRev == nil) {
+            if snapshot.questionnaires != oldValue.questionnaires ||
+                (snapshot.questionnairesRev == nil) != (oldValue.questionnairesRev == nil) {
                 reconcileQuestions(previous: oldValue.questionnaires ?? [])
             }
             guard let old = oldValue.live, old.id != snapshot.live?.id || old.time != snapshot.live?.time,
@@ -111,15 +113,13 @@ struct PairedSession: Identifiable {
     var menuCommand: String?
     var draft = "" {
         didSet {
-            if draft != oldValue && (draft.isEmpty || pending?.received == true) {
-                if pending?.received == true { notice = "" } // That notice described the draft being replaced.
-                pending = nil
+            if draft != oldValue && draft.isEmpty { pending = nil }
+            if let menuCommand, draft.split(maxSplits: 1, whereSeparator: \.isWhitespace).first != "/\(menuCommand)" {
+                self.menuCommand = nil
             }
-            if let menuCommand, draft.split(maxSplits: 1, whereSeparator: \.isWhitespace).first != "/\(menuCommand)" { self.menuCommand = nil }
         }
     }
     var pending: PendingInput?
-    var bridgeReceivedDraft: Bool { pending?.received == true && pending?.text == draft }
     var submitting = false
     var notice = ""
     var deliverMode: DeliverMode = .steer
@@ -128,29 +128,25 @@ struct PairedSession: Identifiable {
     // A cached snapshot (including its menu) isn't live until the replacement connection revalidates it.
     var commandsValidated = true
     var commandsRev: Int? { online && commandsValidated ? snapshot.commandsRev : nil }
-    var visibleQuestionnaires: [Questionnaire] { (snapshot.questionnaires ?? []) + completedQuestionnaires.reversed() }
+    var visibleQuestionnaires: [Questionnaire] { snapshot.questionnaires ?? [] }
 
     private mutating func reconcileQuestions(previous: [Questionnaire]) {
         let active = snapshot.questionnaires ?? [], ids = Set(active.map(\.id))
-        completedQuestionnaires.removeAll { ids.contains($0.id) }
         for form in previous where !ids.contains(form.id) {
             questionDrafts.removeValue(forKey: form.id)
-            let supported = snapshot.questionnairesRev != nil
-            completedQuestionnaires.append(supported ? form : Questionnaire(toolCallId: form.id, questions: form.questions,
-                readOnlyReason: "当前扩展不支持问卷同步，无法确认状态。"))
-            if supported && questionSubmissions[form.id] == nil {
-                questionSubmissions[form.id] = [QuestionSubmission(requestID: "", status: .closed, summary: "")]
-            } else if let index = questionSubmissions[form.id]?.indices.last, questionSubmissions[form.id]?[index].status == .pending {
-                questionSubmissions[form.id]?[index].status = .unknown
+            questionPages.removeValue(forKey: form.id)
+            if var attempts = questionSubmissions[form.id] {
+                for index in attempts.indices where attempts[index].status == .pending {
+                    attempts[index].status = .unknown
+                    attempts[index].checkingReceipt = false
+                }
+                questionSubmissions[form.id] = attempts
+                retainQuestionReceiptsForClosedForm(form.id)
             }
         }
-        while completedQuestionnaires.count > 8 {
-            let id = completedQuestionnaires.removeFirst().id
-            questionPages.removeValue(forKey: id)
-            questionSubmissions.removeValue(forKey: id)
-        }
-        if !active.contains(where: { $0.id == selectedQuestionnaireID }) {
-            selectedQuestionnaireID = active.first?.id ?? selectedQuestionnaire?.id
+        guard let selectedQuestionnaireID, ids.contains(selectedQuestionnaireID) else {
+            self.selectedQuestionnaireID = active.first?.id
+            return
         }
     }
 
@@ -164,6 +160,15 @@ struct PairedSession: Identifiable {
         if status == .unknown { attempt.nextReceiptCheck = Date().addingTimeInterval(10) }
         attempt.receiptChecked = checked || attempt.receiptChecked
         questionSubmissions[form]?[index] = attempt
+        retainQuestionReceiptsForClosedForm(form)
+    }
+    fileprivate mutating func retainQuestionReceiptsForClosedForm(_ form: String) {
+        guard !visibleQuestionnaires.contains(where: { $0.id == form }) else { return }
+        let unresolved = questionSubmissions[form]?.filter {
+            $0.unresolved && $0.code != "expired" && $0.expires > Date()
+        } ?? []
+        if unresolved.isEmpty { questionSubmissions.removeValue(forKey: form) }
+        else { questionSubmissions[form] = Array(unresolved.suffix(8)) }
     }
     var selectedQuestionnaire: Questionnaire? {
         visibleQuestionnaires.first(where: { $0.id == selectedQuestionnaireID }) ?? visibleQuestionnaires.first
@@ -391,6 +396,7 @@ final class SessionStore: ObservableObject {
             sessions[index].questionSubmissions[questionnaire]?[attemptIndex].code = "expired"
             sessions[index].questionSubmissions[questionnaire]?[attemptIndex].rejection = "回执已过期。请先确认电脑上的答复结果，再决定是否重试。"
             sessions[index].questionSubmissions[questionnaire]?[attemptIndex].receiptChecked = true
+            sessions[index].retainQuestionReceiptsForClosedForm(questionnaire)
             return
         }
         sessions[index].questionSubmissions[questionnaire]?[attemptIndex].checkingReceipt = true
@@ -481,8 +487,9 @@ final class SessionStore: ObservableObject {
     func submit(_ id: UUID, stop: Bool = false, picked: String? = nil) async {
         guard let index = sessions.firstIndex(where: { $0.id == id && $0.online && !$0.submitting }) else { return }
         let item = sessions[index], text = item.draft
-        if let picked, text != "/\(picked)" { return } // A later edit must not be submitted by the menu tap.
-        if !stop && item.bridgeReceivedDraft { return }
+        if let picked, text != "/\(picked)" {
+            return // A later edit must not be submitted by the menu tap.
+        }
         // The split composer opens the same picker; never send its command as a prompt.
         if !stop, modelQuery(text) != nil { select(id); screen = .chat; return }
         sessions[index].submitting = true; sessions[index].notice = ""
@@ -490,13 +497,19 @@ final class SessionStore: ObservableObject {
             let result: String
             if stop { try await item.client.abort(); result = "已请求停止本轮。" }
             else {
-                let request = item.pending.flatMap { $0.text == text ? $0 : nil } ?? PendingInput(text: text, id: UUID(), mode: item.deliverMode, commandOnly: item.menuCommand != nil)
+                let request = item.pending.flatMap { $0.text == text ? $0 : nil }
+                    ?? PendingInput(text: text, id: UUID(), mode: item.deliverMode, commandOnly: item.menuCommand != nil)
                 sessions[index].pending = request
-                let kind = try await item.client.send(text, id: request.id, to: item.snapshot, deliverAs: request.mode, commandOnly: request.commandOnly)
-                result = "电脑桥接已收到，尚未确认 Pi 执行。草稿已保留，请核对" + (kind == .command ? "电脑上的命令结果。" : "对话。")
+                let kind = try await item.client.send(text, id: request.id, to: item.snapshot,
+                                                      deliverAs: request.mode, commandOnly: request.commandOnly)
+                let target = kind == .command ? "电脑上的命令结果" : "对话"
+                result = "电脑桥接已收到，尚未确认 Pi 执行；请核对\(target)。"
             }
             guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.online && $0.client === item.client }) else { return }
-            if !stop { sessions[currentIndex].pending?.received = true }
+            if !stop {
+                if sessions[currentIndex].pending?.text == text { sessions[currentIndex].pending = nil }
+                if sessions[currentIndex].draft == text { sessions[currentIndex].draft = "" }
+            }
             sessions[currentIndex].submitting = false; sessions[currentIndex].notice = result
         } catch {
             guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.online && $0.client === item.client }) else { return }

@@ -9,7 +9,7 @@ struct LANFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
-enum DeliverMode: String {
+enum DeliverMode: String, Decodable {
     case steer, followUp
     var label: String { self == .steer ? "⚡ Steer 插话" : "↳ Follow-up 排队" }
 }
@@ -37,6 +37,10 @@ struct Pairing: Equatable {
     }
 }
 
+struct QueuedInput: Decodable, Identifiable, Equatable {
+    let id, text: String
+    let deliverAs: DeliverMode
+}
 struct ChatLine: Decodable, Identifiable, Equatable {
     let id, role, text: String
     let time: Double?
@@ -81,6 +85,7 @@ struct Snapshot: Decodable {
     var commandMenu: CommandMenu?
     var questionnairesRev: Int?
     var questionnaires: [Questionnaire]?
+    var queuedInputs: [QueuedInput]?
     var dockRev: Int?
     var dockSummary: DockSummary?
     var dockBlocks: [DockBlock]?

@@ -4,11 +4,12 @@ import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { clipText } from "./text.ts";
 import { VERSION, type ExtensionAPI, type ExtensionContext, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
-import { interfaces, RequestError, startBridge, type InputHistory, type Line, type ModelItem } from "./bridge.ts";
+import { interfaces, RequestError, startBridge, type InputHistory, type Line, type ModelItem, type Snapshot as BridgeSnapshot } from "./bridge.ts";
 import { observeCommands, prepareInput } from "./commands.ts";
 import { observeDock } from "./dock.ts";
 import { showPairing } from "./pairing.ts";
 import { QuestionRegistry, questionEvents, verifiedQuestionTool } from "./questions.ts";
+import { InputQueueMirror } from "./input-queue.ts";
 
 type Message = MessageEndEvent["message"];
 type Block = { type: string; text?: string };
@@ -94,6 +95,7 @@ export default function (pi: ExtensionAPI) {
   }
   let share: Awaited<ReturnType<typeof startBridge>> | undefined;
   const instanceId = randomUUID(), accepted: InputHistory = new Map();
+  const queue = new InputQueueMirror();
   const questions = new QuestionRegistry("", (channel, payload) => pi.events.emit(channel, payload));
   pi.events.on(questionEvents.prompt, payload => questions.prompt(payload));
   pi.events.on(questionEvents.blocked, payload => questions.blocked(payload));
@@ -105,6 +107,7 @@ export default function (pi: ExtensionAPI) {
   let revision = 0, generation = 0, paired = false;
   let dialog: AbortController | undefined;
   pi.on("session_start", (_e, ctx) => {
+    queue.sync(false);
     commands?.dispose();
     commands = ctx.mode === "tui" ? observeCommands(ctx.ui) : undefined;
     questions.setSession(ctx.sessionManager.getSessionId());
@@ -112,7 +115,12 @@ export default function (pi: ExtensionAPI) {
     dock = ctx.mode === "tui" ? observeDock(ctx.ui, ctx.sessionManager.getSessionId()) : undefined;
   });
   pi.on("message_update", e => { live = e.message; revision++; });
-  pi.on("message_end", e => { if (e.message.role === "assistant") { live = undefined; revision++; } });
+  pi.on("message_end", e => {
+    if (e.message.role === "user" && "content" in e.message) {
+      const text = visibleText(e.message.content);
+      setImmediate(() => queue.consume(text));
+    } else if (e.message.role === "assistant") { live = undefined; revision++; }
+  });
   pi.on("tool_execution_start", (e, ctx) => {
     if (!e.parentToolCallId && e.toolName === "ask_user_question") {
       questions.startTool(e.toolCallId, e.toolName, verifiedQuestionTool(pi.getAllTools()), ctx.mode === "tui", e.args);
@@ -129,7 +137,7 @@ export default function (pi: ExtensionAPI) {
     share?.close(); share = undefined; paired = false;
     dialog?.abort(); dialog = undefined;
   }
-  pi.on("session_shutdown", () => { close(); live = undefined; activeTools.clear(); accepted.clear(); questions.clear(); commands?.dispose(); commands = undefined; dock?.dispose(); dock = undefined; });
+  pi.on("session_shutdown", () => { close(); live = undefined; activeTools.clear(); accepted.clear(); queue.sync(false); questions.clear(); commands?.dispose(); commands = undefined; dock?.dispose(); dock = undefined; });
 
   pi.registerCommand("lan", {
     description: "共享当前会话到 iPhone：/lan [本机局域网 IP]，关闭用 /lan off",
@@ -172,9 +180,19 @@ export default function (pi: ExtensionAPI) {
         const stream = () => ({ id: ctx.sessionManager.getSessionId(), instanceId,
           live: live ? messageLine("stream", live) : null, activeTools: [...activeTools.values()] });
         const cwd = ctx.cwd.startsWith(`${homedir()}/`) ? `~${ctx.cwd.slice(homedir().length)}` : ctx.cwd;
+        const queueSnapshot = () => {
+          queue.sync(ctx.hasPendingMessages() || !ctx.isIdle());
+          return queue.values();
+        };
         try {
           const next = await startBridge(nic, {
-            revision: () => JSON.stringify([instanceId, ctx.sessionManager.getSessionId(), ctx.sessionManager.getLeafId(), name(), branch(), ctx.model?.provider, ctx.model?.id, ctx.thinkingLevel, ctx.isIdle()]),
+            revision: () => {
+              queueSnapshot();
+              return JSON.stringify([
+                instanceId, ctx.sessionManager.getSessionId(), ctx.sessionManager.getLeafId(), name(), branch(),
+                ctx.model?.provider, ctx.model?.id, ctx.thinkingLevel, ctx.isIdle(), queue.revision,
+              ]);
+            },
             stream: { revision: () => revision, read: stream },
             dock: (full, structured, watching) => dock?.snapshot(full, structured, watching) ?? { id: ctx.sessionManager.getSessionId() },
             commands: () => {
@@ -201,19 +219,32 @@ export default function (pi: ExtensionAPI) {
             },
             snapshot: before => {
               const usage = ctx.getContextUsage?.();
-              return { name: name(), busy: !ctx.isIdle(), host, cwd, branch: branch(),
+              const snapshot: BridgeSnapshot = {
+                name: name(), busy: !ctx.isIdle(), host, cwd, branch: branch(),
                 nativeInput: before === null || undefined,
                 modelPicker: before === null ? { current: ctx.model && modelItem(ctx.model) } : undefined,
                 model: [ctx.model?.id, ctx.thinkingLevel].filter(Boolean).join(" · "), tokens: usage?.tokens ?? undefined, percent: usage?.percent ?? undefined,
                 ...page(ctx, before), ...(before === null ? stream() : { id: ctx.sessionManager.getSessionId(), instanceId, live: null, activeTools: [] }) };
+              if (before === null) snapshot.queuedInputs = queueSnapshot();
+              return snapshot;
             },
             input: submission => {
               if (submission.sessionId !== ctx.sessionManager.getSessionId()) throw new RequestError(409, "会话已更换，请重新扫码");
               const input = prepareInput(pi, commands, submission);
               if (input.kind === "message" && ctx.isIdle() && !ctx.model) throw new RequestError(422, "尚未选择模型，消息未提交。");
-              return input;
+              if (!input.queueable || ctx.isIdle()) return input;
+              queue.add({ id: submission.id, text: input.queueText ?? submission.text, deliverAs: submission.deliverAs });
+              return { ...input, async run() {
+                try { await input.run(); }
+                catch (error) { queue.remove(submission.id); throw error; }
+              } };
             },
-            message: (text, deliverAs = "steer") => pi.sendUserMessage(text, { deliverAs, expandPromptTemplates: false }),
+            message: (text, deliverAs = "steer", id = randomUUID()) => {
+              const queued = !ctx.isIdle();
+              if (queued) queue.add({ id, text, deliverAs });
+              try { pi.sendUserMessage(text, { deliverAs, expandPromptTemplates: false }); }
+              catch (error) { if (queued) queue.remove(id); throw error; }
+            },
             abort: () => { if (!ctx.isIdle()) ctx.abort(); },
             onPair: () => {
               if (current !== generation) return;

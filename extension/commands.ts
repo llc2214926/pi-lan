@@ -27,7 +27,7 @@ export function prepareInput(pi: ExtensionAPI, commands: ReturnType<typeof obser
     resource = pi.getCommands().some(c => c.name === (c.source === "prompt" ? template : name));
   }
   if (commandOnly && !resource) throw new RequestError(422, "此命令或参数形式在当前会话不可用，未作为消息发送");
-  return { kind: resource ? "command" : "message", run: () => pi.sendUserMessage(slash ? text : raw,
+  return { kind: resource ? "command" : "message", queueable: !resource, queueText: slash ? text : raw, run: () => pi.sendUserMessage(slash ? text : raw,
     { deliverAs, expandPromptTemplates: true }) };
 }
 

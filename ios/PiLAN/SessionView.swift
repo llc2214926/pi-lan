@@ -145,17 +145,21 @@ struct SessionView: View {
     private var transcript: some View {
         ScrollViewReader { scroll in
             GeometryReader { viewport in
+                let queuedInputs = history == nil && item.online ? (item.snapshot.queuedInputs ?? []) : []
+                let queuedInputIDs = queuedInputs.map(\.id).joined(separator: ",")
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         LazyVStack(alignment: .leading, spacing: 6) {
                             if let cursor = page.before, item.online {
                                 HStack {
                                     Rectangle().fill(theme.border).frame(height: 1)
-                                    Chip(loading ? "正在读取…" : "↑ 查看更早 40 条消息", theme.muted) { Task { await load(cursor) } }.disabled(loading)
+                                    Chip(loading ? "正在读取…" : "↑ 查看更早 40 条消息", theme.muted) {
+                                        Task { await load(cursor) }
+                                    }.disabled(loading)
                                     Rectangle().fill(theme.border).frame(height: 1)
                                 }
                             }
-                            if page.messages.isEmpty && page.live == nil && (page.activeTools ?? []).isEmpty {
+                            if page.messages.isEmpty, page.live == nil, (page.activeTools ?? []).isEmpty, queuedInputs.isEmpty {
                                 Text("暂无消息").foregroundStyle(theme.dim)
                             }
                             ForEach(page.messages) { message($0) }
@@ -163,8 +167,11 @@ struct SessionView: View {
                                 ForEach(page.activeTools ?? []) { message($0) }
                                 if let live = page.live { message(live, streaming: true) }
                             }
+                            ForEach(queuedInputs) { queuedInput($0) }
                         }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("transcript")) } action: { frame in
+                            .onGeometryChange(for: CGRect.self) { proxy in
+                                proxy.frame(in: .named("transcript"))
+                            } action: { frame in
                                 if !transcriptLaidOut {
                                     transcriptLaidOut = true; followOutput = true
                                     DispatchQueue.main.async { scroll.scrollTo("bottom", anchor: .bottom) }
@@ -185,7 +192,9 @@ struct SessionView: View {
                         if !didTranscriptMove { followOutput = true }
                         dragStartTop = nil
                     })
-                    .onChange(of: [page.messages.last?.id, page.live?.text, page.activeTools?.last?.id], initial: true) { _, _ in
+                    .onChange(of: [
+                        page.messages.last?.id, page.live?.text, page.activeTools?.last?.id, queuedInputIDs,
+                    ], initial: true) { _, _ in
                         if history == nil && followOutput { scroll.scrollTo("bottom", anchor: .bottom) }
                     }
                     .overlay(alignment: .bottomTrailing) {
@@ -246,8 +255,7 @@ struct SessionView: View {
                     Chip("↗ 多会话群发", theme.accent) {
                         showBroadcast = true
                     }.disabled(store.liveSessions.isEmpty)
-                    // The bridge already has a received draft, so quick inputs start a new one.
-                    let fresh = item.draft.isEmpty || item.bridgeReceivedDraft
+                    let fresh = item.draft.isEmpty
                     if item.commandsRev != nil {
                         Chip("/ 命令建议", theme.accent) {
                             if fresh { draft.wrappedValue = "/" }
@@ -256,7 +264,6 @@ struct SessionView: View {
                             .keepsDraftFocus().accessibilityIdentifier("slashSuggestions")
                     }
                     Chip("继续", theme.muted) {
-                        if item.bridgeReceivedDraft { draft.wrappedValue = "" } // Clear first: the sent text may already be 继续.
                         draft.wrappedValue = fresh ? "继续" : "\(item.draft) 继续"
                     }
                 }
@@ -277,7 +284,7 @@ struct SessionView: View {
                 }.padding(.vertical, 4)
             }.padding(.horizontal, 8).panel(theme.bg, theme.borderStrong)
                 .overlay(alignment: .top) {
-                    if !item.bridgeReceivedDraft { commandPopup.alignmentGuide(.top) { $0[.bottom] + 3 } }
+                    commandPopup.alignmentGuide(.top) { $0[.bottom] + 3 }
                 }.zIndex(1)
         }.padding(.horizontal, 12).padding(.vertical, 8).background(theme.surface)
             .task(id: catalogRequest) {
@@ -292,18 +299,18 @@ struct SessionView: View {
         let empty = item.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let disabled = item.submitting || (!choosing && (!item.online || empty))
         let button = Button {
-            if choosing || item.bridgeReceivedDraft { draft.wrappedValue = ""; notice = "" }
+            if choosing { draft.wrappedValue = ""; notice = "" }
             else { submit(stop: false) }
         } label: {
-            Text(choosing ? "取消" : item.bridgeReceivedDraft ? "新草稿" : "发送").font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text(choosing ? "取消" : "发送").font(.subheadline.weight(.semibold)).lineLimit(1)
                 .padding(.horizontal, 8).frame(minWidth: 72, minHeight: actionHeight)
                 .foregroundStyle(choosing ? theme.accent : theme.bg)
                 .panel(choosing ? theme.accentDim : theme.accent, theme.accent).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(disabled).opacity(disabled ? 0.45 : 1)
         if choosing {
-            button.keepsDraftFocus().accessibilityLabel("取消选择模型").accessibilityIdentifier("cancelModel")
-        } else if item.bridgeReceivedDraft {
-            button.accessibilityLabel("已核对，清空并开始新草稿").accessibilityIdentifier("newDraft")
+            button.keepsDraftFocus()
+                .accessibilityLabel("取消选择模型")
+                .accessibilityIdentifier("cancelModel")
         } else { button.accessibilityIdentifier("send") }
     }
 
@@ -644,7 +651,9 @@ private struct CommandPopup: View {
                 Spacer()
                 Text((mirror.map { "电脑 \($0.prefix)" } ?? "本会话命令") + " · 点命令执行，填参后发送").foregroundStyle(theme.green)
             }.font(.system(size: 10, design: .monospaced)).foregroundStyle(theme.dim).padding(.horizontal, 6).padding(.top, 3)
-        }.font(.system(size: 11.5, design: .monospaced)).padding(5).background(theme.bgDeep)
+        }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.system(size: 11.5, design: .monospaced)).padding(5).background(theme.bgDeep)
             .overlay(alignment: .top) { Color(hex: 0xd46a43).frame(height: 1) }
             .overlay(alignment: .bottom) { Color(hex: 0xd46a43).opacity(0.45).frame(height: 1) }
             .keepsDraftFocus()
@@ -707,6 +716,17 @@ private struct BroadcastForm: View {
 }
 
 private extension SessionView {
+    func queuedInput(_ input: QueuedInput) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(input.deliverAs == .steer ? "待插队" : "待排队")
+                .font(.caption2.monospaced()).foregroundStyle(theme.dim)
+            Text(verbatim: input.text).foregroundStyle(theme.muted)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }.font(.callout).padding(10).frame(maxWidth: .infinity, alignment: .leading)
+            .panel(theme.bgDeep, theme.border)
+            .accessibilityIdentifier("queued-\(input.id)")
+    }
+
     @ViewBuilder func message(_ line: ChatLine, streaming: Bool = false) -> some View {
         if line.role == "user" {
             VStack(alignment: .leading, spacing: 4) {

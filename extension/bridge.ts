@@ -35,12 +35,14 @@ export type Snapshot = DockFields & Partial<Pick<CommandSnapshot, "commandsRev" 
   nativeInput?: boolean; modelPicker?: { current?: ModelItem };
   host?: string; cwd?: string; branch?: string; model?: string; tokens?: number; percent?: number; activeTools?: Line[];
   questionnairesRev?: number; questionnaires?: QuestionSnapshot["questionnaires"];
+  queuedInputs?: QueuedInput[];
 };
 
 export type DeliverMode = "steer" | "followUp";
+export type QueuedInput = { id: string; text: string; deliverAs: DeliverMode };
 
-export type NativeInput = { sessionId: string; text: string; deliverAs: DeliverMode; commandOnly: boolean };
-export type PreparedInput = { kind: "command" | "message"; run(): void | Promise<void> };
+export type NativeInput = { id: string; sessionId: string; text: string; deliverAs: DeliverMode; commandOnly: boolean };
+export type PreparedInput = { kind: "command" | "message"; queueable?: boolean; queueText?: string; run(): void | Promise<void> };
 export type InputHistory = Map<string, { kind: PreparedInput["kind"]; digest: string }>;
 
 type Actions = {
@@ -55,7 +57,7 @@ type Actions = {
   answerQuestion?(sessionId: string, toolCallId: string, requestId: string, answers: QuestionAnswer[]): Promise<QuestionReceipt>;
   questionReceipt?(requestId: string): QuestionReceipt;
   input(input: NativeInput): PreparedInput;
-  message(text: string, deliverAs?: DeliverMode): void;
+  message(text: string, deliverAs?: DeliverMode, id?: string): void;
   abort(): void;
   onPair?(): void;
 };
@@ -191,7 +193,7 @@ export async function startBridge(nic: Interface, actions: Actions, accepted: In
         if (prior && prior.digest !== digest) throw new RequestError(409, "请求编号已用于其他输入");
         const receipt = (kind: PreparedInput["kind"]) => reply(res, 202, native ? { kind, receivedBy: "bridge" } : undefined);
         if (prior) return receipt(prior.kind);
-        const input = native ? actions.input({ sessionId: sessionId as string, text, deliverAs, commandOnly: commandOnly as boolean }) : undefined;
+        const input = native ? actions.input({ id, sessionId: sessionId as string, text, deliverAs, commandOnly: commandOnly as boolean }) : undefined;
         const kind = input?.kind ?? "message";
         const entry = { kind, digest };
         accepted.set(id, entry);
@@ -206,7 +208,7 @@ export async function startBridge(nic: Interface, actions: Actions, accepted: In
           if (closed) return;
         }
         try {
-          if (input) await input.run(); else actions.message(text, deliverAs);
+          if (input) await input.run(); else actions.message(text, deliverAs, id);
         } catch (error) {
           if (accepted.get(id) === entry && !res.headersSent) accepted.delete(id);
           throw error;

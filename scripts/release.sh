@@ -5,9 +5,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 REPO="llc2214926/pi-lan"
 REMOTE="https://github.com/$REPO.git"
-VERSION="0.1.3"
+VERSION="0.1.4"
 TAG="v$VERSION"
-BUILD="7"
+BUILD="8"
 ARTIFACT="dist/PiLAN-$VERSION-build$BUILD-unsigned.ipa"
 MODE="${1:-build}"
 
@@ -163,7 +163,7 @@ REMOTE_TAG_COMMIT="${REMOTE_TAG_COMMIT:-$REMOTE_TAG}"
 cp "$ARTIFACT" "$PUBLISH_ARTIFACT"
 gh release create "$TAG" "$PUBLISH_ARTIFACT" --repo "$REPO" --verify-tag \
   --title "Pi LAN $VERSION" \
-  --notes '修复 iOS 应用包权限、会话识别、发送回执及重试、问卷同步与流式传输。请同时更新 Mac 扩展和 iOS App。'
+  --notes '修复命令建议弹层宽度、发送后草稿清空和问卷完成状态；新增手机 Steering/Follow-up 队列状态镜像。请同时更新 Mac 扩展和 iOS App。'
 REMOTE_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.name == "PiLAN-unsigned.ipa") | .digest')"
 [[ "$REMOTE_DIGEST" == "sha256:$SHA" ]] || fail 'Release 附件摘要与本机构建不符。'
 verify_asset PiLAN-unsigned.ipa
