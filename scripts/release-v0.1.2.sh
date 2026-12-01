@@ -20,8 +20,7 @@ case "$MODE" in build|--build-only) PUBLISH=0 ;; --publish) PUBLISH=1 ;; *) fail
 [[ "$(git branch --show-current)" == master ]] || fail '请在 master 分支执行。'
 [[ -z "$(git status --porcelain --untracked-files=all)" ]] || fail '工作区必须干净；先提交或处理现有改动。'
 [[ "$(git remote get-url --push origin)" == "$REMOTE" ]] || fail 'origin 不是预期的 GitHub 仓库。'
-HEAD_PARENT="$(git rev-parse HEAD^)"
-[[ "$HEAD_PARENT" == "$FEATURE_COMMIT" || ( "$HEAD_PARENT" == "$RELEASE_SCRIPT_COMMIT" && "$(git rev-parse "$HEAD_PARENT^")" == "$FEATURE_COMMIT" ) ]] || fail '请在选择同步功能提交上直接添加该发布脚本后再运行。'
+git merge-base --is-ancestor "$FEATURE_COMMIT" HEAD && git merge-base --is-ancestor "$RELEASE_SCRIPT_COMMIT" HEAD || fail '当前提交不包含预期的功能和发布脚本。'
 
 python3 - "$VERSION" "$BUILD" <<'PY'
 import pathlib, re, sys
@@ -36,6 +35,7 @@ PY
 
 mkdir -p .local
 WORK="$(mktemp -d "$ROOT/.local/release-v0.1.2.XXXXXX")"
+PUBLISH_ARTIFACT="$WORK/PiLAN-unsigned.ipa"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/tmp" "$WORK/module-cache-sim" "$WORK/module-cache-device"
 export TMPDIR="$WORK/tmp/"
@@ -123,20 +123,39 @@ fi
 command -v gh >/dev/null || fail '需要安装 GitHub CLI（gh）。'
 gh auth status --hostname github.com >/dev/null || fail '请先用 gh auth login 登录 GitHub。'
 LOCAL_TAG="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" || true)"
-[[ -z "$LOCAL_TAG" || "$LOCAL_TAG" == "$(git rev-parse HEAD)" ]] || fail '本地版本标签已指向其他提交。'
 REMOTE_TAG="$(git ls-remote origin "refs/tags/$TAG" | awk '{print $1}')"
 REMOTE_TAG_COMMIT="$(git ls-remote origin "refs/tags/$TAG^{}" | awk '{print $1}')"
 REMOTE_TAG_COMMIT="${REMOTE_TAG_COMMIT:-$REMOTE_TAG}"
-[[ -z "$REMOTE_TAG_COMMIT" || "$REMOTE_TAG_COMMIT" == "$(git rev-parse HEAD)" ]] || fail '远端版本标签已存在且指向其他提交。'
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+  [[ -n "$REMOTE_TAG_COMMIT" && ( -z "$LOCAL_TAG" || "$LOCAL_TAG" == "$REMOTE_TAG_COMMIT" ) ]] || fail '已有 Release 的本地与远端标签不一致。'
+  git merge-base --is-ancestor "$REMOTE_TAG_COMMIT" HEAD || fail '已有 Release 标签不在当前分支历史中。'
   EXISTING_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.name == "PiLAN-unsigned.ipa") | .digest')"
-  [[ "$EXISTING_DIGEST" == "sha256:$SHA" ]] || fail '该版本的 GitHub Release 已存在但附件不同；不会覆盖。'
-  VERIFY="$WORK/existing-release.ipa"
+  if [[ "$EXISTING_DIGEST" == "sha256:$SHA" ]]; then
+    VERIFY="$WORK/existing-release.ipa"
+    gh release download "$TAG" --repo "$REPO" --pattern PiLAN-unsigned.ipa --output "$VERIFY"
+    cmp "$ARTIFACT" "$VERIFY" || fail '已有 Release 的附件与本机构建不同。'
+    printf '该版本已发布，附件与本机构建一致：https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
+    exit 0
+  fi
+  [[ -z "$EXISTING_DIGEST" ]] || fail '该版本已有 PiLAN-unsigned.ipa 附件且摘要不同；不会覆盖。'
+  LEGACY_NAME="$(basename "$ARTIFACT")"
+  LEGACY_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq ".assets[] | select(.name == \"$LEGACY_NAME\") | .digest")"
+  [[ "$LEGACY_DIGEST" == "sha256:$SHA" ]] || fail '已有 Release 附件既缺少预期名称，也与本机构建不符。'
+  VERIFY="$WORK/existing-release-versioned.ipa"
+  gh release download "$TAG" --repo "$REPO" --pattern "$(basename "$ARTIFACT")" --output "$VERIFY"
+  cmp "$ARTIFACT" "$VERIFY" || fail '已有 Release 的版本化附件与本机构建不同。'
+  cp "$ARTIFACT" "$PUBLISH_ARTIFACT"
+  gh release upload "$TAG" "$PUBLISH_ARTIFACT" --repo "$REPO"
+  REMOTE_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.name == "PiLAN-unsigned.ipa") | .digest')"
+  [[ "$REMOTE_DIGEST" == "sha256:$SHA" ]] || fail 'Release 稳定名称附件摘要与本机构建不符。'
+  VERIFY="$WORK/existing-release-stable.ipa"
   gh release download "$TAG" --repo "$REPO" --pattern PiLAN-unsigned.ipa --output "$VERIFY"
-  cmp "$ARTIFACT" "$VERIFY" || fail '已有 Release 的附件与本机构建不同。'
-  printf '该版本已发布，附件与本机构建一致：https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
+  cmp "$ARTIFACT" "$VERIFY" || fail 'Release 稳定名称附件回下载校验失败。'
+  printf '已补充稳定文件名的发布附件：https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
   exit 0
 fi
+[[ -z "$LOCAL_TAG" || "$LOCAL_TAG" == "$(git rev-parse HEAD)" ]] || fail '本地版本标签已指向其他提交。'
+[[ -z "$REMOTE_TAG_COMMIT" || "$REMOTE_TAG_COMMIT" == "$(git rev-parse HEAD)" ]] || fail '远端版本标签已存在且指向其他提交。'
 read -r -p "将推送 master 并创建 GitHub Release ${TAG}（不覆盖现有发布）。继续？[y/N] " confirm
 [[ "$confirm" == y || "$confirm" == Y ]] || { printf '已取消发布；构建文件保留在 %s。\n' "$ARTIFACT"; exit 0; }
 
@@ -148,7 +167,8 @@ REMOTE_TAG_COMMIT="$(git ls-remote origin "refs/tags/$TAG^{}" | awk '{print $1}'
 REMOTE_TAG_COMMIT="${REMOTE_TAG_COMMIT:-$REMOTE_TAG}"
 [[ "$REMOTE_TAG_COMMIT" == "$(git rev-parse HEAD)" ]] || fail '未确认远端版本标签指向当前提交。'
 
-gh release create "$TAG" "$ARTIFACT#PiLAN-unsigned.ipa" --repo "$REPO" --verify-tag \
+cp "$ARTIFACT" "$PUBLISH_ARTIFACT"
+gh release create "$TAG" "$PUBLISH_ARTIFACT" --repo "$REPO" --verify-tag \
   --title "Pi LAN $VERSION" \
   --notes '新增 iPhone 选择问卷同步：支持多题、单选、多选和自定义回答；预览题、来源不兼容与不支持的运行环境仍需在电脑处理。答案通过独立回执通道提交，断线时不会自动重发。需要同时更新电脑扩展和 iOS App。'
 REMOTE_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.name == "PiLAN-unsigned.ipa") | .digest')"
