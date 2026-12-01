@@ -5,22 +5,23 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 REPO="llc2214926/pi-lan"
 REMOTE="https://github.com/$REPO.git"
-TAG="v0.1.2"
-VERSION="0.1.2"
-BUILD="6"
-FEATURE_COMMIT="60b4cb70c6a807baf0b08908b4562f0d4732aec8"
-RELEASE_SCRIPT_COMMIT="1976ffc59bc68bc460a7a8423fcade06285d4260"
+VERSION="0.1.3"
+TAG="v$VERSION"
+BUILD="7"
 ARTIFACT="dist/PiLAN-$VERSION-build$BUILD-unsigned.ipa"
 MODE="${1:-build}"
 
 fail() { printf '发布停止：%s\n' "$1" >&2; exit 1; }
-[[ $# -le 1 ]] || fail '用法：scripts/release-v0.1.2.sh [--build-only|--publish]'
-case "$MODE" in build|--build-only) PUBLISH=0 ;; --publish) PUBLISH=1 ;; *) fail '用法：scripts/release-v0.1.2.sh [--build-only|--publish]' ;; esac
-
-[[ "$(git branch --show-current)" == master ]] || fail '请在 master 分支执行。'
-[[ -z "$(git status --porcelain --untracked-files=all)" ]] || fail '工作区必须干净；先提交或处理现有改动。'
-[[ "$(git remote get-url --push origin)" == "$REMOTE" ]] || fail 'origin 不是预期的 GitHub 仓库。'
-git merge-base --is-ancestor "$FEATURE_COMMIT" HEAD && git merge-base --is-ancestor "$RELEASE_SCRIPT_COMMIT" HEAD || fail '当前提交不包含预期的功能和发布脚本。'
+[[ $# -le 1 ]] || fail '用法：scripts/release.sh [--build-only|--publish]'
+case "$MODE" in build|--build-only) PUBLISH=0 ;; --publish) PUBLISH=1 ;; *) fail '参数无效。' ;; esac
+if (( PUBLISH )); then
+  [[ "$(git branch --show-current)" == master ]] || fail '请在 master 分支发布。'
+  [[ -z "$(git status --porcelain --untracked-files=all)" ]] || fail '发布前工作区必须干净。'
+  [[ "$(git remote get-url --push origin)" == "$REMOTE" ]] || fail 'origin 不是预期的 GitHub 仓库。'
+  git merge-base --is-ancestor fc139ff258973659f9b796fc71373ca307b2feb6 HEAD || fail '缺少预期的发布历史。'
+fi
+[[ -x node_modules/.bin/tsc ]] || fail '请先安装项目的开发依赖（需要本地 TypeScript 编译器）。'
+npm run check
 
 python3 - "$VERSION" "$BUILD" <<'PY'
 import pathlib, re, sys
@@ -34,7 +35,7 @@ if project.count(f'MARKETING_VERSION = {version};') != 2 or project.count(f'CURR
 PY
 
 mkdir -p .local
-WORK="$(mktemp -d "$ROOT/.local/release-v0.1.2.XXXXXX")"
+WORK="$(mktemp -d "$ROOT/.local/release-XXXXXX")"
 PUBLISH_ARTIFACT="$WORK/PiLAN-unsigned.ipa"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/tmp" "$WORK/module-cache-sim" "$WORK/module-cache-device"
@@ -47,13 +48,7 @@ SIM_SDK="$DEVELOPER_DIR/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhone
 DEVICE_SDK="$DEVELOPER_DIR/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
 [[ -x "$SWIFTC" && -x "$LIPO" && -d "$SIM_SDK" && -d "$DEVICE_SDK" ]] || fail '找不到完整的 Xcode Swift 工具链或 iOS SDK。'
 
-if [[ -x node_modules/.bin/tsc ]]; then
-  npm run check
-elif command -v tsc >/dev/null 2>&1; then
-  tsc --noEmit
-else
-  printf '提示：没有安装 TypeScript 编译器，跳过 tsc；本次功能验证已在开发环境执行。\n' >&2
-fi
+
 SWIFT_FILES=(ios/PiLAN/*.swift)
 "$SWIFTC" -module-name PiLAN -parse-as-library -swift-version 5 \
   -target arm64-apple-ios17.0-simulator -sdk "$SIM_SDK" \
@@ -86,16 +81,16 @@ if codesign -dv "$APP/PiLAN" >/dev/null 2>&1; then fail '设备可执行文件�
 
 mkdir -p dist
 BUILD_ARTIFACT="$WORK/PiLAN-unsigned.ipa"
-python3 - "$APP" "$BUILD_ARTIFACT" <<'PY'
+python3 - "$APP" "$BUILD_ARTIFACT" "$VERSION" "$BUILD" <<'PY'
 import pathlib, sys, zipfile
-app, output = map(pathlib.Path, sys.argv[1:])
+app, output = map(pathlib.Path, sys.argv[1:3])
 files = ['PiLAN', 'Info.plist', 'Icon60@2x.png', 'Icon60@3x.png']
 with zipfile.ZipFile(output, 'x', zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
     for name in files:
         entry = zipfile.ZipInfo('Payload/PiLAN.app/' + name, date_time=(1980, 1, 1, 0, 0, 0))
         entry.compress_type = zipfile.ZIP_DEFLATED
         entry.create_system = 3
-        entry.external_attr = 0o100644 << 16
+        entry.external_attr = (0o100755 if name == "PiLAN" else 0o100644) << 16
         archive.writestr(entry, (app / name).read_bytes())
 with zipfile.ZipFile(output) as archive:
     expected = {'Payload/PiLAN.app/' + name for name in files}
@@ -103,10 +98,11 @@ with zipfile.ZipFile(output) as archive:
         raise SystemExit('IPA 文件清单或 ZIP 校验失败。')
     import plistlib
     info = plistlib.loads(archive.read('Payload/PiLAN.app/Info.plist'))
-    if info['CFBundleShortVersionString'] != '0.1.2' or info['CFBundleVersion'] != '6':
+    if (info['CFBundleShortVersionString'], info['CFBundleVersion']) != tuple(sys.argv[3:5]):
         raise SystemExit('IPA 内版本号错误。')
 PY
-unzip -tq "$BUILD_ARTIFACT"
+unzip -q "$BUILD_ARTIFACT" -d "$WORK/verify"
+[[ -x "$WORK/verify/Payload/PiLAN.app/PiLAN" ]] || fail '解包后的主程序没有执行权限。'
 if [[ -e "$ARTIFACT" ]]; then
   cmp "$BUILD_ARTIFACT" "$ARTIFACT" || fail "$ARTIFACT 已存在且与本次构建不同；不会覆盖。"
 else
@@ -116,10 +112,13 @@ SHA="$(shasum -a 256 "$ARTIFACT" | awk '{print $1}')"
 printf '\n构建完成：%s\nSHA-256: %s\n' "$ARTIFACT" "$SHA"
 
 if (( ! PUBLISH )); then
-  printf '只完成本地构建。确认后再运行：scripts/release-v0.1.2.sh --publish\n'
+  printf '只完成本地构建。确认后再运行：scripts/release.sh --publish\n'
   exit 0
 fi
 
+verify_asset() {
+  gh release download "$TAG" --repo "$REPO" --pattern "$1" --output - | cmp "$ARTIFACT" - || fail 'Release 附件回下载校验失败。'
+}
 command -v gh >/dev/null || fail '需要安装 GitHub CLI（gh）。'
 gh auth status --hostname github.com >/dev/null || fail '请先用 gh auth login 登录 GitHub。'
 LOCAL_TAG="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" || true)"
@@ -131,9 +130,7 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   git merge-base --is-ancestor "$REMOTE_TAG_COMMIT" HEAD || fail '已有 Release 标签不在当前分支历史中。'
   EXISTING_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.name == "PiLAN-unsigned.ipa") | .digest')"
   if [[ "$EXISTING_DIGEST" == "sha256:$SHA" ]]; then
-    VERIFY="$WORK/existing-release.ipa"
-    gh release download "$TAG" --repo "$REPO" --pattern PiLAN-unsigned.ipa --output "$VERIFY"
-    cmp "$ARTIFACT" "$VERIFY" || fail '已有 Release 的附件与本机构建不同。'
+    verify_asset PiLAN-unsigned.ipa
     printf '该版本已发布，附件与本机构建一致：https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
     exit 0
   fi
@@ -141,16 +138,12 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   LEGACY_NAME="$(basename "$ARTIFACT")"
   LEGACY_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq ".assets[] | select(.name == \"$LEGACY_NAME\") | .digest")"
   [[ "$LEGACY_DIGEST" == "sha256:$SHA" ]] || fail '已有 Release 附件既缺少预期名称，也与本机构建不符。'
-  VERIFY="$WORK/existing-release-versioned.ipa"
-  gh release download "$TAG" --repo "$REPO" --pattern "$(basename "$ARTIFACT")" --output "$VERIFY"
-  cmp "$ARTIFACT" "$VERIFY" || fail '已有 Release 的版本化附件与本机构建不同。'
+  verify_asset "$LEGACY_NAME"
   cp "$ARTIFACT" "$PUBLISH_ARTIFACT"
   gh release upload "$TAG" "$PUBLISH_ARTIFACT" --repo "$REPO"
   REMOTE_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.name == "PiLAN-unsigned.ipa") | .digest')"
   [[ "$REMOTE_DIGEST" == "sha256:$SHA" ]] || fail 'Release 稳定名称附件摘要与本机构建不符。'
-  VERIFY="$WORK/existing-release-stable.ipa"
-  gh release download "$TAG" --repo "$REPO" --pattern PiLAN-unsigned.ipa --output "$VERIFY"
-  cmp "$ARTIFACT" "$VERIFY" || fail 'Release 稳定名称附件回下载校验失败。'
+  verify_asset PiLAN-unsigned.ipa
   printf '已补充稳定文件名的发布附件：https://github.com/%s/releases/tag/%s\n' "$REPO" "$TAG"
   exit 0
 fi
@@ -170,10 +163,8 @@ REMOTE_TAG_COMMIT="${REMOTE_TAG_COMMIT:-$REMOTE_TAG}"
 cp "$ARTIFACT" "$PUBLISH_ARTIFACT"
 gh release create "$TAG" "$PUBLISH_ARTIFACT" --repo "$REPO" --verify-tag \
   --title "Pi LAN $VERSION" \
-  --notes '新增 iPhone 选择问卷同步：支持多题、单选、多选和自定义回答；预览题、来源不兼容与不支持的运行环境仍需在电脑处理。答案通过独立回执通道提交，断线时不会自动重发。需要同时更新电脑扩展和 iOS App。'
+  --notes '修复 iOS 应用包权限、会话识别、发送回执及重试、问卷同步与流式传输。请同时更新 Mac 扩展和 iOS App。'
 REMOTE_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.name == "PiLAN-unsigned.ipa") | .digest')"
 [[ "$REMOTE_DIGEST" == "sha256:$SHA" ]] || fail 'Release 附件摘要与本机构建不符。'
-VERIFY="$WORK/PiLAN-unsigned.ipa"
-gh release download "$TAG" --repo "$REPO" --pattern PiLAN-unsigned.ipa --output "$VERIFY"
-cmp "$ARTIFACT" "$VERIFY" || fail 'Release 回下载校验失败。'
+verify_asset PiLAN-unsigned.ipa
 printf '\n已发布并回下载核验：%s\nhttps://github.com/%s/releases/tag/%s\nSHA-256: %s\n' "$VERSION (build $BUILD)" "$REPO" "$TAG" "$SHA"

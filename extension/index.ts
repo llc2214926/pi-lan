@@ -1,8 +1,10 @@
 import { basename } from "node:path";
 import { homedir, hostname } from "node:os";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { clipText } from "./text.ts";
 import { VERSION, type ExtensionAPI, type ExtensionContext, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
-import { interfaces, RequestError, startBridge, type Line, type ModelItem } from "./bridge.ts";
+import { interfaces, RequestError, startBridge, type InputHistory, type Line, type ModelItem } from "./bridge.ts";
 import { observeCommands, prepareInput } from "./commands.ts";
 import { observeDock } from "./dock.ts";
 import { showPairing } from "./pairing.ts";
@@ -21,7 +23,7 @@ function visibleText(content: string | readonly Block[]) {
 }
 function line(id: string, role: string, text: string, extra?: Partial<Line>): Line | null {
   if (!text) return null;
-  return { id, role, text: text.length > 16000 ? `${text.slice(0, 16000)}\n…（过长，请在电脑查看全文）` : text, ...extra };
+  return { id, role, text: clipText(text, 16000) + (text.length > 16000 ? "\n…（过长，请在电脑查看全文）" : ""), ...extra };
 }
 function messageLine(id: string, m: Message): Line | null {
   switch (m.role) {
@@ -38,7 +40,7 @@ function messageLine(id: string, m: Message): Line | null {
     }
     case "toolResult": return line(id, "tool", `${m.toolName} · ${m.isError ? "失败" : "完成"}\n${visibleText(m.content)}`,
       { tool: m.toolName, state: m.isError ? "error" : "done" });
-    case "bashExecution": return line(id, "tool", `$ ${m.command}\n${m.output}`, { tool: "bash", state: m.exitCode ? "error" : "done" });
+    case "bashExecution": return line(id, "tool", `$ ${m.command}\n${m.output}`, { tool: "bash", state: m.cancelled ? "stopped" : m.exitCode === 0 ? "done" : "error" });
     case "custom": return m.display ? line(id, "notice", visibleText(m.content)) : null;
     default: return null;
   }
@@ -68,9 +70,21 @@ function sessionModels(ctx: ExtensionContext) {
   return scoped.flatMap(({ model }) => byKey.get(`${model.provider}\0${model.id}`) ?? []);
 }
 
-function gitBranch(cwd: string) {
-  try { return execFileSync("git", ["symbolic-ref", "--short", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 750 }).trim(); }
-  catch { return undefined; } // A shared session need not be in a Git checkout.
+function branchReader(cwd: string) {
+  const args = ["symbolic-ref", "--short", "HEAD"];
+  let branch: string | undefined;
+  try { branch = execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 750 }).trim(); }
+  catch { /* Detached HEAD or not a Git checkout. */ }
+  let nextCheck = performance.now() + 3000;
+  return () => {
+    if (performance.now() >= nextCheck) {
+      nextCheck = Infinity;
+      execFile("git", args, { cwd, encoding: "utf8", timeout: 750 }, (error, out) => {
+        branch = error ? undefined : out.trim(); nextCheck = performance.now() + 3000;
+      });
+    }
+    return branch;
+  };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -79,6 +93,7 @@ export default function (pi: ExtensionAPI) {
     throw new Error("pi-lan requires Pi >=1.7.0 (stable)");
   }
   let share: Awaited<ReturnType<typeof startBridge>> | undefined;
+  const instanceId = randomUUID(), accepted: InputHistory = new Map();
   const questions = new QuestionRegistry("", (channel, payload) => pi.events.emit(channel, payload));
   pi.events.on(questionEvents.prompt, payload => questions.prompt(payload));
   pi.events.on(questionEvents.blocked, payload => questions.blocked(payload));
@@ -96,13 +111,13 @@ export default function (pi: ExtensionAPI) {
     dock?.dispose();
     dock = ctx.mode === "tui" ? observeDock(ctx.ui, ctx.sessionManager.getSessionId()) : undefined;
   });
-  pi.on("message_update", e => { if (share) { live = e.message; revision++; } });
+  pi.on("message_update", e => { live = e.message; revision++; });
   pi.on("message_end", e => { if (e.message.role === "assistant") { live = undefined; revision++; } });
   pi.on("tool_execution_start", (e, ctx) => {
     if (!e.parentToolCallId && e.toolName === "ask_user_question") {
-      questions.startTool(e.toolCallId, e.toolName, verifiedQuestionTool(pi.getAllTools()), ctx.mode === "tui");
+      questions.startTool(e.toolCallId, e.toolName, verifiedQuestionTool(pi.getAllTools()), ctx.mode === "tui", e.args);
     }
-    if (!share || e.parentToolCallId) return;
+    if (e.parentToolCallId) return;
     activeTools.set(e.toolCallId, { id: e.toolCallId, role: "tool", tool: e.toolName, state: "running", text: `${e.toolName} · 运行中` });
     revision++;
   });
@@ -111,10 +126,10 @@ export default function (pi: ExtensionAPI) {
 
   function close() {
     generation++;
-    share?.close(); share = undefined; live = undefined; paired = false; activeTools.clear();
+    share?.close(); share = undefined; paired = false;
     dialog?.abort(); dialog = undefined;
   }
-  pi.on("session_shutdown", () => { close(); questions.clear(); commands?.dispose(); commands = undefined; dock?.dispose(); dock = undefined; });
+  pi.on("session_shutdown", () => { close(); live = undefined; activeTools.clear(); accepted.clear(); questions.clear(); commands?.dispose(); commands = undefined; dock?.dispose(); dock = undefined; });
 
   pi.registerCommand("lan", {
     description: "共享当前会话到 iPhone：/lan [本机局域网 IP]，关闭用 /lan off",
@@ -153,11 +168,14 @@ export default function (pi: ExtensionAPI) {
           } finally { if (dialog === picker) dialog = undefined; }
         }
         const name = () => pi.getSessionName() || basename(ctx.cwd) || "Pi 会话";
-        const branch = gitBranch(ctx.cwd), host = hostname();
+        const branch = branchReader(ctx.cwd), host = hostname();
+        const stream = () => ({ id: ctx.sessionManager.getSessionId(), instanceId,
+          live: live ? messageLine("stream", live) : null, activeTools: [...activeTools.values()] });
         const cwd = ctx.cwd.startsWith(`${homedir()}/`) ? `~${ctx.cwd.slice(homedir().length)}` : ctx.cwd;
         try {
           const next = await startBridge(nic, {
-            revision: () => JSON.stringify([ctx.sessionManager.getLeafId(), name(), ctx.model?.provider, ctx.model?.id, ctx.thinkingLevel, ctx.isIdle(), revision]),
+            revision: () => JSON.stringify([instanceId, ctx.sessionManager.getSessionId(), ctx.sessionManager.getLeafId(), name(), branch(), ctx.model?.provider, ctx.model?.id, ctx.thinkingLevel, ctx.isIdle()]),
+            stream: { revision: () => revision, read: stream },
             dock: (full, structured, watching) => dock?.snapshot(full, structured, watching) ?? { id: ctx.sessionManager.getSessionId() },
             commands: () => {
               const state = commands?.read();
@@ -183,15 +201,17 @@ export default function (pi: ExtensionAPI) {
             },
             snapshot: before => {
               const usage = ctx.getContextUsage?.();
-              return { id: ctx.sessionManager.getSessionId(), name: name(), busy: !ctx.isIdle(), host, cwd, branch,
+              return { name: name(), busy: !ctx.isIdle(), host, cwd, branch: branch(),
                 nativeInput: before === null || undefined,
                 modelPicker: before === null ? { current: ctx.model && modelItem(ctx.model) } : undefined,
                 model: [ctx.model?.id, ctx.thinkingLevel].filter(Boolean).join(" · "), tokens: usage?.tokens ?? undefined, percent: usage?.percent ?? undefined,
-                ...page(ctx, before), live: !before && live ? messageLine("stream", live) : null, activeTools: before ? [] : [...activeTools.values()] };
+                ...page(ctx, before), ...(before === null ? stream() : { id: ctx.sessionManager.getSessionId(), instanceId, live: null, activeTools: [] }) };
             },
             input: submission => {
               if (submission.sessionId !== ctx.sessionManager.getSessionId()) throw new RequestError(409, "会话已更换，请重新扫码");
-              return prepareInput(pi, commands, submission);
+              const input = prepareInput(pi, commands, submission);
+              if (input.kind === "message" && ctx.isIdle() && !ctx.model) throw new RequestError(422, "尚未选择模型，消息未提交。");
+              return input;
             },
             message: (text, deliverAs = "steer") => pi.sendUserMessage(text, { deliverAs, expandPromptTemplates: false }),
             abort: () => { if (!ctx.isIdle()) ctx.abort(); },
@@ -200,7 +220,7 @@ export default function (pi: ExtensionAPI) {
               if (!paired) ctx.ui.setStatus("pi-lan", "iPhone 已连接 · /lan off");
               paired = true; dialog?.abort();
             },
-          });
+          }, accepted);
           if (current !== generation) { next.close(); return; }
           share = next;
         } catch (error) {

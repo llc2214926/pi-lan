@@ -28,10 +28,10 @@ export class RequestError extends Error {
   constructor(status: number, message: string) { super(message); this.status = status; }
 }
 
-export type Line = { id: string; role: string; text: string; time?: number; tool?: string; state?: "running" | "done" | "error" };
+export type Line = { id: string; role: string; text: string; time?: number; tool?: string; state?: "running" | "done" | "error" | "stopped" };
 export type ModelItem = { provider: string; id: string; name: string };
 export type Snapshot = DockFields & Partial<Pick<CommandSnapshot, "commandsRev" | "commandMenu">> & {
-  id: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null;
+  id: string; instanceId?: string; name: string; busy: boolean; messages: Line[]; before: string | null; live: Line | null;
   nativeInput?: boolean; modelPicker?: { current?: ModelItem };
   host?: string; cwd?: string; branch?: string; model?: string; tokens?: number; percent?: number; activeTools?: Line[];
   questionnairesRev?: number; questionnaires?: QuestionSnapshot["questionnaires"];
@@ -41,9 +41,11 @@ export type DeliverMode = "steer" | "followUp";
 
 export type NativeInput = { sessionId: string; text: string; deliverAs: DeliverMode; commandOnly: boolean };
 export type PreparedInput = { kind: "command" | "message"; run(): void | Promise<void> };
+export type InputHistory = Map<string, { kind: PreparedInput["kind"]; digest: string }>;
 
 type Actions = {
   revision(): string;
+  stream?: { revision(): number; read(): { id: string; instanceId: string; live: Line | null; activeTools: Line[] } };
   snapshot(before: string | null): Snapshot;
   dock?(full: boolean, structured: boolean, watching: boolean): { id: string } & DockFields;
   commands?(): ({ id: string } & CommandSnapshot) | undefined;
@@ -89,7 +91,7 @@ function messageBody(body: Record<string, unknown>): { id: string; text: string;
   return { id: body.id.toLowerCase(), text: body.text, deliverAs };
 }
 
-export async function startBridge(nic: Interface, actions: Actions) {
+export async function startBridge(nic: Interface, actions: Actions, accepted: InputHistory = new Map()) {
   const token = randomBytes(24).toString("base64url");
   const auth = Buffer.from(`Bearer ${token}`);
   const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" });
@@ -99,7 +101,7 @@ export async function startBridge(nic: Interface, actions: Actions) {
     "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "keyUsage=critical,digitalSignature"], { input: key, stdio: ["pipe", "pipe", "pipe"], timeout: 5000 });
   const pin = createHash("sha256").update(new X509Certificate(cert).raw).digest("base64url");
   const sockets = new Set<Socket>();
-  const accepted = new Map<string, PreparedInput["kind"]>();
+  const waitingForFlush = new Set<string>();
   let closed = false;
 
   const server = createServer({ key, cert, minVersion: "TLSv1.2", handshakeTimeout: 6000,
@@ -121,16 +123,22 @@ export async function startBridge(nic: Interface, actions: Actions) {
         const format = req.headers["x-pilan-dock"], structured = format === "2" || format === "2-open";
         const questionState = before === null && !fullDock && req.headers["x-pilan-questions"] === "1" ? actions.questions?.() : undefined;
         const dock = before === null ? actions.dock?.(fullDock, structured, format === "2-open") : undefined;
+        const stream = before === null && !fullDock ? actions.stream : undefined;
+        const streamRev = stream?.revision() ?? 0, negotiated = !!stream && req.headers["x-pilan-stream"] === "1";
         const version = [before, fullDock, structured, fullDock && dock ? dock.id : actions.revision(), menu,
-          ...(questionState ? [questionState.revision] : [])];
+          ...(questionState ? [questionState.revision] : []), negotiated ? "stream1" : streamRev];
         const base = createHash("sha256").update(JSON.stringify(version)).digest("base64url");
-        const tag = `"${base}.${dock?.dockRev ?? 0}"`, previous = req.headers["if-none-match"];
+        const tag = negotiated ? `"${base}.${streamRev}.${dock?.dockRev ?? 0}"` : `"${base}.${dock?.dockRev ?? 0}"`, previous = req.headers["if-none-match"];
         res.setHeader("ETag", tag);
         if (previous === tag) return reply(res, 304);
         // Only opted-in clients can merge a dock-only change into a cached transcript.
-        if (dock && url.searchParams.get("dock") === "summary" && previous?.startsWith(`"${base}.`)) {
+        if (dock && url.searchParams.get("dock") === "summary" && previous?.startsWith(negotiated ? `"${base}.${streamRev}.` : `"${base}.`)) {
           res.setHeader("X-PiLAN-Delta", "dock");
           return reply(res, 200, dock);
+        }
+        if (negotiated && url.searchParams.get("dock") === "summary" && previous?.startsWith(`"${base}.`)) {
+          res.setHeader("X-PiLAN-Delta", "stream");
+          return reply(res, 200, { ...stream!.read(), dock });
         }
         if (fullDock && dock) return reply(res, 200, dock);
         const snapshot = { ...actions.snapshot(before), ...dock, ...menu,
@@ -176,24 +184,34 @@ export async function startBridge(nic: Interface, actions: Actions) {
       if (req.method === "POST" && (native || url.pathname === "/v1/message")) {
         const body = await jsonBody(req), { id, text, deliverAs = "steer" } = messageBody(body);
         if (closed) return reply(res, 410);
+        const { sessionId, commandOnly = false } = body;
+        if (native && (typeof sessionId !== "string" || !sessionId || typeof commandOnly !== "boolean")) throw new RequestError(400, "无效的会话或命令请求");
+        const digest = createHash("sha256").update(JSON.stringify([native, sessionId, commandOnly, deliverAs, text])).digest("hex");
         const prior = accepted.get(id);
-        if (prior) return reply(res, 202, native ? { kind: prior } : undefined);
-        let input: PreparedInput | undefined;
-        if (native) {
-          const { sessionId, commandOnly = false } = body;
-          if (typeof sessionId !== "string" || !sessionId || typeof commandOnly !== "boolean") throw new RequestError(400, "无效的会话或命令请求");
-          input = actions.input({ sessionId, text, deliverAs, commandOnly });
-        } else actions.message(text, deliverAs); // Legacy clients send literal messages only.
+        if (prior && prior.digest !== digest) throw new RequestError(409, "请求编号已用于其他输入");
+        const receipt = (kind: PreparedInput["kind"]) => reply(res, 202, native ? { kind, receivedBy: "bridge" } : undefined);
+        if (prior) return receipt(prior.kind);
+        const input = native ? actions.input({ sessionId: sessionId as string, text, deliverAs, commandOnly: commandOnly as boolean }) : undefined;
         const kind = input?.kind ?? "message";
-        accepted.set(id, kind);
+        const entry = { kind, digest };
+        accepted.set(id, entry);
         if (accepted.size > 256) accepted.delete(accepted.keys().next().value!);
-        if (!input) return reply(res, 202);
-        // /new, /reload and even extension commands can revoke this very connection.
-        const flushed = finished(res, { cleanup: true });
-        reply(res, 202, { kind });
-        // A lost receipt doesn't cancel an accepted input; a retry of the same ID must not run it twice.
-        await flushed.catch(() => {});
-        if (!closed) await input.run();
+        if (kind === "command") {
+          // /new and /reload can revoke the connection themselves. This receipt is not proof of execution.
+          waitingForFlush.add(id);
+          const flushed = finished(res, { cleanup: true });
+          receipt(kind);
+          await flushed.catch(() => {});
+          waitingForFlush.delete(id);
+          if (closed) return;
+        }
+        try {
+          if (input) await input.run(); else actions.message(text, deliverAs);
+        } catch (error) {
+          if (accepted.get(id) === entry && !res.headersSent) accepted.delete(id);
+          throw error;
+        }
+        if (!res.headersSent) receipt(kind);
         return;
       }
       if (req.method === "POST" && url.pathname === "/v1/abort") { actions.abort(); return reply(res, 202); }
@@ -219,6 +237,11 @@ export async function startBridge(nic: Interface, actions: Actions) {
   return {
     // The empty path saves the byte that keeps even a 15-character IPv4 + 5-digit port in QR v5.
     link: `pilan://${nic.address}:${bound.port}#${pin}.${token}`,
-    close() { closed = true; server.close(); for (const socket of sockets) socket.destroy(); accepted.clear(); },
+    close() {
+      closed = true; server.close(); for (const socket of sockets) socket.destroy();
+      // Only forget commands this listener never dispatched. Completed IDs survive re-pairing.
+      for (const id of waitingForFlush) accepted.delete(id);
+      waitingForFlush.clear();
+    },
   };
 }

@@ -31,7 +31,19 @@
 
 **构建与边界：** TypeScript 检查、Swift 模拟器和 arm64 iOS 设备二进制直接编译链接通过；已核对未签名 IPA 的四个文件与设备构建逐字节一致。真实隔离 TUI ↔ App 的历史、发送一次、流式输出、停止、拒绝错误令牌/指纹及撤销共享均复验通过。未测实体 iPhone 对屏扫码、跨设备通用剪贴板和真机签名安装。`xcodebuild` 仍因本机 `IDESimulatorFoundation` / `DVTDownloads` 插件不匹配，未运行到编译阶段；未将直接编译表述为 archive 成功。
 
-本次本地证据：`.local/fix-3RN2cpBo/` 中的 `resume-final.log`、`stop-resume.log`、`separate-fold.log`、`store.log`、`real-e2e.log`、`ui-ref.log`、`density.log`、`qr.log`、`canonical-final.log`、`dock-final.log`、`bench-release.log` 和 `macho.log`。测试夹具不随包发布。
+## 0.1.3 仓库修复与只读验收
+
+此记录补充并取代与 0.1.2 同一问题相关的旧构建记录；不表示已发布 GitHub Release。当前工作区提交基线为 `fc139ff`，本次修改未提交、未推送。
+
+- **服务端/扩展：** 本地 Node/Pi 1.7 TLS E2E 通过实例身份、不同终端打开相同历史仍分开、同实例换址保留去重、重复 ID 改载荷冲突、idle 无模型拒收、异常回执解释一致、工具中途共享仍显示工具、取消 Shell 行显示「已停止」、分支变化刷新版本、只有新鲜的已鉴权最新页查询触发 Pi 状态。四十条 8 KiB 合成历史的完整响应为 331,450 B；流式变化为 291 B；不变的 ETag 返回 304；旧客户端仍收到兼容快照。
+- **问卷：** 使用真实 `@juicesharp/rpiv-ask-user-question` 2.16.0 answer handler、Pi 1.7 EventBus 与 TLS Bridge，验证手机答案按原始选项索引返回真实工具、可信调用题面核对、文字漂移只读、preview 只读、回执独立、不重发。同来源问卷答案事件和每个 Pi 实例的状态各按已验证的工具调用 ID 核对；不存在一个未经校验、跨实例共用的答复记录。
+- **iOS Store：** 独立 Swift assertion harness 验证不同 Pi 运行实例即使 session ID 相同也不合并、传统无 instance ID 的链接仅在链接本身完全相同时合并、换址重试沿用原 ID/投递模式并保留草稿但不自动重发、桥接确认后双击不再提交、已接受问卷回执不被较晚的 POST/断线错误覆盖、明确拒绝保留为拒绝、结束 Q1 选择仍活动的 Q2、24 份问卷只保留 8 份最近结束的卡片和对应状态。新增两次未确认的问卷答复后查询最新回执的回归断言通过；同一断言在旧 `firstIndex` 实现下失败。
+- **iOS Simulator：** 专用 iOS 17.2、隔离的 Pi LAN 构建与本地 TLS 对端点实际跑通「停止的 Shell 结果」「未确认发送草稿与明确新草稿按钮」「流式更新不抢走用户滚动位置、回到最新继续跟随」「只读含 preview 的问卷可翻页」「Q1 关闭后在分屏看见 Q2」「四条长选项、高字阶、自定义中文回答进入真实答案事件、下一题、按原选项序号返回工具」。此次在原已启动的专用模拟器中仅安装并运行修复版 App，未重启/重置模拟器、未打开 Simulator 窗口、未改设置；验证「继续」不会追加已确认的旧草稿，点「新草稿」同时清除过期状态提示；另验证上滑暂停跟随、两次流式更新不移动阅读位置、「回到最新」后恢复跟随。实际运行路径为 iOS 18 SDK 中 iOS 16.0+ 的 `onGeometryChange`，iOS 17 类型检查与模拟器构建通过。Simulator 没有显示标准软件键盘，因此未验收实体键盘或实际软键盘遮挡布局。
+- **修复后回归：** 逐项复现并修复审查发现的七项问题：问卷结果查询最新尝试、快捷 chip 不追加已确认草稿、移除无人读取的 detached receipt 并在限额前过滤过期回执、README 改成用户操作说明、替换已确认草稿时清除旧提示、合并回执清理转发方法；iOS 17 模拟器实际验证流式滚动和新草稿快捷操作。最后运行的 TypeScript 5.9.3 `npm run check`、桥接/问卷/命令/Dock/二维码本地验证、Swift 状态断言和 iOS 17 类型检查均通过；修改后 IPA SHA-256 见下。
+- **配对状态：** 服务端只在配对密钥通过验证、请求无浏览器 `Origin`、且 `GET /v1/session` 请求最新页（无 `before`、无 `dock=full`、无条件请求）并成功生成快照后调用 `onPair`。这个回调发生在写出 HTTP 响应前；所以电脑的「iPhone 已连接」**不能证明手机已收到响应**。iOS 端只有在 TLS 证书指纹匹配并成功解码会话快照后才建卡。手机绿点的 `IDLE` 只是最后一次成功快照显示 Pi 空闲，不代表发送的任务已执行。
+- **本地 IPA：** `dist/PiLAN-0.1.3-build7-unsigned.ipa`，SHA-256 `6d34b731722cf9bc0473c38697da9530f6325b64d3d4e1b28cc6c0f2dde8d491`。修复后重建；ZIP 校验通过，解包后共四个预期文件，主程序模式为 `0755`，bundle 版本 `0.1.3 (7)`。隔离的假 `git` / `gh` shell 验证首次 Release 上传后的 `--output - | cmp` 流程通过；未运行真实 `scripts/release.sh --publish`，未改动 GitHub 标签、分支或 Release。
+
+验证脚本、Pi 进程、TLS listener、模拟器和 Swift 辅助源码均在 `.local/fix-audit-z9ealY/` 及其他忽略目录中；不随安装包发布。
 
 ## 0.1.2 选择问卷同步（本机静态/协议验证）
 

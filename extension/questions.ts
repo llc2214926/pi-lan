@@ -62,7 +62,8 @@ export function verifiedQuestionTool(tools: { name: string; sourceInfo: { origin
     packageVersion(tool.sourceInfo.source, tool.sourceInfo.baseDir, tool.sourceInfo.path);
 }
 
-function safeQuestions(value: unknown): { questions: Question[]; reason?: string } {
+function safeQuestions(value: unknown, fromCall = false): { questions: Question[]; reason?: string } {
+  const normalize = (s: string) => (fromCall ? s.replace(/\r\n/g, "\n").replace(/\r/g, "") : s).replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
   if (!isRecord(value) || !Array.isArray(value.questions) || value.questions.length < 1 || value.questions.length > 4) {
     return { questions: [], reason: "无法安全读取，请在电脑处理。" };
   }
@@ -70,22 +71,23 @@ function safeQuestions(value: unknown): { questions: Question[]; reason?: string
   let textBytes = 0;
   for (const candidate of value.questions) {
     if (!isRecord(candidate) || typeof candidate.header !== "string" || candidate.header.length > 16 ||
-        typeof candidate.question !== "string" || typeof candidate.multiSelect !== "boolean" ||
+        typeof candidate.question !== "string" || !(typeof candidate.multiSelect === "boolean" || (fromCall && candidate.multiSelect === undefined)) ||
         !Array.isArray(candidate.options) || candidate.options.length < 2 || candidate.options.length > 4) {
       return { questions: [], reason: "无法安全读取，请在电脑处理。" };
     }
-    textBytes += Buffer.byteLength(candidate.header) + Buffer.byteLength(candidate.question);
+    textBytes += Buffer.byteLength(normalize(candidate.header)) + Buffer.byteLength(normalize(candidate.question));
     const options: QuestionOption[] = [];
     for (const option of candidate.options) {
       if (!isRecord(option) || typeof option.label !== "string" || option.label.length > 60 ||
-          typeof option.description !== "string" || typeof option.hasPreview !== "boolean") {
+          typeof option.description !== "string" || (fromCall ? option.preview !== undefined && typeof option.preview !== "string" : typeof option.hasPreview !== "boolean")) {
         return { questions: [], reason: "无法安全读取，请在电脑处理。" };
       }
-      textBytes += Buffer.byteLength(option.label) + Buffer.byteLength(option.description);
+      textBytes += Buffer.byteLength(normalize(option.label)) + Buffer.byteLength(normalize(option.description));
       if (textBytes > MAX_QUESTIONNAIRE_BYTES) return { questions: [], reason: "内容过长，请在电脑查看并回答。" };
-      options.push({ label: option.label, description: option.description, hasPreview: option.hasPreview });
+      options.push({ label: normalize(option.label), description: normalize(option.description),
+        hasPreview: fromCall ? typeof option.preview === "string" && !!normalize(option.preview) : option.hasPreview === true });
     }
-    questions.push({ header: candidate.header, question: candidate.question, multiSelect: candidate.multiSelect, options });
+    questions.push({ header: normalize(candidate.header), question: normalize(candidate.question), multiSelect: candidate.multiSelect === true, options });
   }
   if (textBytes > MAX_QUESTIONNAIRE_BYTES) return { questions: [], reason: "内容过长，请在电脑查看并回答。" };
   if (questions.some(question => question.options.some(option => option.hasPreview))) {
@@ -123,10 +125,9 @@ function validateAnswers(questionnaire: Questionnaire, value: unknown): Question
 export class QuestionRegistry {
   private sessionId: string;
   private revision = 0;
-  private order = 0;
-  private readonly tools = new Set<string>();
+  private readonly tools = new Map<string, ReturnType<typeof safeQuestions>>();
   private readonly tuiTools = new Set<string>();
-  private readonly questionnaires = new Map<string, { value: Questionnaire; order: number }>();
+  private readonly questionnaires = new Map<string, Questionnaire>();
   private readonly receipts = new Map<string, StoredReceipt>();
 
   constructor(sessionId: string, private readonly emit: (channel: string, payload: unknown) => void) { this.sessionId = sessionId; }
@@ -136,9 +137,9 @@ export class QuestionRegistry {
     this.clear(); this.sessionId = sessionId;
   }
 
-  startTool(id: string, toolName: string, verified: boolean, tui: boolean) {
-    if (verified && toolName === "ask_user_question" && id && id.length <= 200) {
-      this.tools.add(id);
+  startTool(id: string, toolName: string, verified: boolean, tui: boolean, args: unknown) {
+    if (verified && toolName === "ask_user_question" && id && id.length <= 200 && this.tools.size < MAX_ACTIVE) {
+      this.tools.set(id, safeQuestions(args, true));
       if (tui) this.tuiTools.add(id);
     }
   }
@@ -146,28 +147,27 @@ export class QuestionRegistry {
   endTool(id: string) {
     this.tools.delete(id); this.tuiTools.delete(id);
     if (this.questionnaires.delete(id)) this.revision++;
-    for (const receipt of this.receipts.values()) if (receipt.toolCallId === id && receipt.status === "pending") this.finish(receipt, "closed");
+    for (const receipt of this.receipts.values()) if (receipt.toolCallId === id && receipt.status === "pending") this.finish(receipt, "unknown");
   }
 
   prompt(payload: unknown) {
     if (!isRecord(payload) || typeof payload.toolCallId !== "string" || !this.tools.has(payload.toolCallId)) return;
     const id = payload.toolCallId;
-    const safe = safeQuestions(payload);
-    const value: Questionnaire = {
-      toolCallId: id, questions: safe.questions,
-      ...(!this.tuiTools.has(id) ? { readOnlyReason: "此运行环境不能远程回答，请在电脑处理。" } : {}),
-      ...(safe.reason ? { readOnlyReason: safe.reason } : {}),
-    };
+    const expected = this.tools.get(id)!;
+    const announcement = safeQuestions(payload);
+    const mismatch = JSON.stringify(expected.questions) !== JSON.stringify(announcement.questions);
+    const reason = mismatch ? "题面与工具调用不一致，请在电脑处理。" : expected.reason ?? announcement.reason ??
+      (!this.tuiTools.has(id) ? "此运行环境不能远程回答，请在电脑处理。" : undefined);
+    const value: Questionnaire = { toolCallId: id, questions: expected.questions, ...(reason && { readOnlyReason: reason }) };
     if (!this.questionnaires.has(id) && this.questionnaires.size >= MAX_ACTIVE) return;
     if (this.questionnaires.has(id)) {
       const existing = this.questionnaires.get(id)!;
-      if (JSON.stringify(existing.value) === JSON.stringify(value)) return;
-      existing.value = { ...existing.value, readOnlyReason: "题面发生变化，请在电脑处理。" };
+      if (JSON.stringify(existing) === JSON.stringify(value)) return;
+      this.questionnaires.set(id, { ...existing, readOnlyReason: "题面发生变化，请在电脑处理。" });
       this.revision++;
       return;
     }
-    this.order++;
-    this.questionnaires.set(id, { value, order: this.order });
+    this.questionnaires.set(id, value);
     this.revision++;
   }
 
@@ -176,7 +176,7 @@ export class QuestionRegistry {
     if (payload.active === false) { this.endTool(payload.toolCallId); return; }
     if (payload.active === true && !this.questionnaires.has(payload.toolCallId) && this.questionnaires.size < MAX_ACTIVE) {
       this.questionnaires.set(payload.toolCallId, {
-        value: { toolCallId: payload.toolCallId, questions: [], readOnlyReason: "未收到题面，请在电脑处理。" }, order: ++this.order,
+        toolCallId: payload.toolCallId, questions: [], readOnlyReason: "未收到题面，请在电脑处理。",
       });
       this.revision++;
     }
@@ -194,12 +194,12 @@ export class QuestionRegistry {
 
   snapshot(sessionId: string): QuestionSnapshot {
     if (sessionId !== this.sessionId) throw new QuestionFault(409, "会话已更换，请重新扫码。");
-    return { revision: this.revision, questionnaires: [...this.questionnaires.values()].sort((a, b) => a.order - b.order).map(({ value }) => value) };
+    return { revision: this.revision, questionnaires: [...this.questionnaires.values()] };
   }
 
   async answer(sessionId: string, toolCallId: string, requestId: string, value: unknown): Promise<QuestionReceipt> {
     if (sessionId !== this.sessionId) throw new QuestionFault(409, "会话已更换，请重新扫码。");
-    this.prune();
+    this.reapReceipts();
     const key = this.receiptKey(sessionId, requestId), digest = createHash("sha256").update(canonicalJSON(value)).digest("hex");
     const previous = this.receipts.get(key);
     if (previous) {
@@ -210,7 +210,7 @@ export class QuestionRegistry {
       });
       return this.publicReceipt(previous);
     }
-    const current = this.questionnaires.get(toolCallId)?.value;
+    const current = this.questionnaires.get(toolCallId);
     if (!current || !this.tools.has(toolCallId)) throw new QuestionFault(409, "问卷已结束，请刷新后确认。");
     if (current.readOnlyReason) throw new QuestionFault(422, "此问卷只能在电脑上回答。");
     const answers = validateAnswers(current, value);
@@ -219,14 +219,14 @@ export class QuestionRegistry {
     const receipt: StoredReceipt = { sessionId, toolCallId, requestId, digest, status: "pending", updatedAt: Date.now() };
     const waiting = new Promise<QuestionReceipt>(resolve => { receipt.resolve = resolve; });
     receipt.timer = setTimeout(() => this.finish(receipt, "unknown"), ANSWER_TIMEOUT);
-    this.receipts.set(key, receipt); this.trimReceipts();
+    this.receipts.set(key, receipt); this.reapReceipts();
     this.emit(ANSWER, { toolCallId, requestId, answers });
     return await waiting;
   }
 
   lookup(sessionId: string, requestId: string): QuestionReceipt {
     if (sessionId !== this.sessionId) throw new QuestionFault(409, "会话已更换，请重新扫码。");
-    this.prune();
+    this.reapReceipts();
     const receipt = this.receipts.get(this.receiptKey(sessionId, requestId));
     return receipt ? this.publicReceipt(receipt) : { requestId, status: "unknown" };
   }
@@ -250,12 +250,11 @@ export class QuestionRegistry {
     const resolve = receipt.resolve; receipt.resolve = undefined;
     resolve?.(this.publicReceipt(receipt));
   }
-  private prune() {
-    const now = Date.now();
-    for (const [key, receipt] of this.receipts) if (receipt.status !== "pending" && now - receipt.updatedAt > RECEIPT_TTL) this.receipts.delete(key);
-  }
-  private trimReceipts() {
-    this.prune();
+  private reapReceipts(now = Date.now()) {
+    for (const [key, receipt] of this.receipts) {
+      if (receipt.status === "pending" && now - receipt.updatedAt >= ANSWER_TIMEOUT) this.finish(receipt, "unknown");
+      if (receipt.status !== "pending" && now - receipt.updatedAt > RECEIPT_TTL) this.receipts.delete(key);
+    }
     while (this.receipts.size > MAX_RECEIPTS) {
       const oldest = [...this.receipts].find(([, receipt]) => receipt.status !== "pending");
       if (!oldest) break;

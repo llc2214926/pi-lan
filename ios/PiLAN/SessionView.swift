@@ -14,6 +14,12 @@ struct SessionView: View {
     @FocusState private var draftFocused: Bool
     @ScaledMetric(relativeTo: .subheadline) private var actionHeight = Chip.defaultHeight
     @ViewState private var showBroadcast = false
+    @ViewState private var followOutput = true
+    @ViewState private var previousTop: CGFloat?
+    @ViewState private var dragStartTop: CGFloat?
+    @ViewState private var didTranscriptMove = false
+    @ViewState private var transcriptLaidOut = false
+    @ViewState private var isTranscriptDrag = false
 
     private var theme: TUITheme { store.theme }
     private var page: Snapshot { history ?? item.snapshot }
@@ -42,14 +48,14 @@ struct SessionView: View {
                     }.disabled(item.submitting)
                 } else if item.busy { Text("可插话或停止") }
                 else { Text("ETag 1s").foregroundStyle(theme.dim) }
-                if history != nil { Chip("返回最新", theme.accent) { history = nil; notice = "" } }
+                if history != nil { Chip("返回最新", theme.accent) { followOutput = true; history = nil; notice = "" } }
             }.font(.system(size: 11, design: .monospaced)).foregroundStyle(item.color(theme))
                 .padding(.horizontal, 12).padding(.vertical, 4).background(theme.bgDeep)
             if !notice.isEmpty || !item.notice.isEmpty {
                 Text(notice.isEmpty ? item.notice : notice).font(.caption).foregroundStyle(theme.muted).padding(.horizontal)
             }
             if history == nil { composer }
-        }.sheet(isPresented: $showBroadcast) { BroadcastForm(store: store) { notice = $0; showBroadcast = false } }
+        }.sheet(isPresented: $showBroadcast) { BroadcastForm(store: store) }
     }
     private var tuiDock: some View {
         Group {
@@ -138,27 +144,56 @@ struct SessionView: View {
 
     private var transcript: some View {
         ScrollViewReader { scroll in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if let cursor = page.before, item.online {
-                        HStack {
-                            Rectangle().fill(theme.border).frame(height: 1)
-                            Chip(loading ? "正在读取…" : "↑ 查看更早 40 条消息", theme.muted) { Task { await load(cursor) } }.disabled(loading)
-                            Rectangle().fill(theme.border).frame(height: 1)
+            GeometryReader { viewport in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            if let cursor = page.before, item.online {
+                                HStack {
+                                    Rectangle().fill(theme.border).frame(height: 1)
+                                    Chip(loading ? "正在读取…" : "↑ 查看更早 40 条消息", theme.muted) { Task { await load(cursor) } }.disabled(loading)
+                                    Rectangle().fill(theme.border).frame(height: 1)
+                                }
+                            }
+                            if page.messages.isEmpty && page.live == nil && (page.activeTools ?? []).isEmpty {
+                                Text("暂无消息").foregroundStyle(theme.dim)
+                            }
+                            ForEach(page.messages) { message($0) }
+                            if history == nil && item.online {
+                                ForEach(page.activeTools ?? []) { message($0) }
+                                if let live = page.live { message(live, streaming: true) }
+                            }
+                        }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("transcript")) } action: { frame in
+                                if !transcriptLaidOut {
+                                    transcriptLaidOut = true; followOutput = true
+                                    DispatchQueue.main.async { scroll.scrollTo("bottom", anchor: .bottom) }
+                                } else if frame.maxY <= viewport.size.height + 12 { followOutput = true }
+                                else if isTranscriptDrag, let dragStartTop, abs(frame.minY - dragStartTop) > 1 {
+                                    didTranscriptMove = true; followOutput = false
+                                }
+                                previousTop = frame.minY
+                            }
+                        Color.clear.frame(height: 1).id("bottom")
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.coordinateSpace(name: "transcript")
+                    .simultaneousGesture(DragGesture(minimumDistance: 8).onChanged { _ in
+                        if !isTranscriptDrag { dragStartTop = previousTop; didTranscriptMove = false }
+                        isTranscriptDrag = true
+                    }.onEnded { _ in
+                        isTranscriptDrag = false
+                        if !didTranscriptMove { followOutput = true }
+                        dragStartTop = nil
+                    })
+                    .onChange(of: [page.messages.last?.id, page.live?.text, page.activeTools?.last?.id], initial: true) { _, _ in
+                        if history == nil && followOutput { scroll.scrollTo("bottom", anchor: .bottom) }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if history == nil && !followOutput {
+                            Chip("↓ 回到最新", theme.accent) { followOutput = true; scroll.scrollTo("bottom", anchor: .bottom) }
+                                .padding(6).accessibilityIdentifier("followLatest")
                         }
                     }
-                    if page.messages.isEmpty && page.live == nil && (page.activeTools ?? []).isEmpty {
-                        Text("暂无消息").foregroundStyle(theme.dim)
-                    }
-                    ForEach(page.messages) { message($0) }
-                    if history == nil && item.online {
-                        ForEach(page.activeTools ?? []) { message($0) }
-                        if let live = page.live { message(live, streaming: true) }
-                    }
-                    Color.clear.frame(height: 1).id("bottom")
-                }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
-            }.onChange(of: [page.messages.last?.id, page.live?.text, page.activeTools?.last?.id], initial: true) { _, _ in
-                if history == nil { scroll.scrollTo("bottom", anchor: .bottom) }
             }
         }
     }
@@ -180,7 +215,10 @@ struct SessionView: View {
                 }
             }
             if let questionnaire = item.selectedQuestionnaire {
-                QuestionnaireCard(item: item, questionnaire: questionnaire, store: store, theme: theme)
+                ScrollView {
+                    QuestionnaireCard(item: item, questionnaire: questionnaire, store: store, theme: theme)
+                }.scrollBounceBehavior(.basedOnSize).accessibilityIdentifier("questionBody")
+                    .id(store.questionPage(for: item.id, questionnaire: questionnaire.id)).id(questionnaire.id)
             }
         }.frame(maxHeight: 370).background(theme.surface)
     }
@@ -188,10 +226,10 @@ struct SessionView: View {
     @MainActor private func load(_ cursor: String) async {
         guard !loading else { return }; loading = true
         defer { loading = false }
-        let snapshotID = item.snapshot.id
+
         do {
             let (next, _) = try await item.client.snapshot(before: cursor)
-            guard let next, next.id == snapshotID else { throw LANFailure("会话已更换，请返回最新消息。") }
+            guard let next, next.sameSession(as: item.snapshot) else { throw LANFailure("会话已更换，请返回最新消息。") }
             history = next; notice = ""
         } catch { notice = error.localizedDescription }
     }
@@ -208,14 +246,19 @@ struct SessionView: View {
                     Chip("↗ 多会话群发", theme.accent) {
                         showBroadcast = true
                     }.disabled(store.liveSessions.isEmpty)
+                    // The bridge already has a received draft, so quick inputs start a new one.
+                    let fresh = item.draft.isEmpty || item.bridgeReceivedDraft
                     if item.commandsRev != nil {
                         Chip("/ 命令建议", theme.accent) {
-                            if item.draft.isEmpty { draft.wrappedValue = "/" }
+                            if fresh { draft.wrappedValue = "/" }
                             draftFocused = true
-                        }.disabled(!item.draft.isEmpty && commandQuery(item.draft) == nil)
+                        }.disabled(!fresh && commandQuery(item.draft) == nil)
                             .keepsDraftFocus().accessibilityIdentifier("slashSuggestions")
                     }
-                    Chip("继续", theme.muted) { draft.wrappedValue = item.draft.isEmpty ? "继续" : "\(item.draft) 继续" }
+                    Chip("继续", theme.muted) {
+                        if item.bridgeReceivedDraft { draft.wrappedValue = "" } // Clear first: the sent text may already be 继续.
+                        draft.wrappedValue = fresh ? "继续" : "\(item.draft) 继续"
+                    }
                 }
             }
             HStack(alignment: .bottom, spacing: 7) {
@@ -234,7 +277,7 @@ struct SessionView: View {
                 }.padding(.vertical, 4)
             }.padding(.horizontal, 8).panel(theme.bg, theme.borderStrong)
                 .overlay(alignment: .top) {
-                    commandPopup.alignmentGuide(.top) { $0[.bottom] + 3 }
+                    if !item.bridgeReceivedDraft { commandPopup.alignmentGuide(.top) { $0[.bottom] + 3 } }
                 }.zIndex(1)
         }.padding(.horizontal, 12).padding(.vertical, 8).background(theme.surface)
             .task(id: catalogRequest) {
@@ -249,15 +292,18 @@ struct SessionView: View {
         let empty = item.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let disabled = item.submitting || (!choosing && (!item.online || empty))
         let button = Button {
-            if choosing { draft.wrappedValue = "" } else { submit(stop: false) }
+            if choosing || item.bridgeReceivedDraft { draft.wrappedValue = ""; notice = "" }
+            else { submit(stop: false) }
         } label: {
-            Text(choosing ? "取消" : "发送").font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text(choosing ? "取消" : item.bridgeReceivedDraft ? "新草稿" : "发送").font(.subheadline.weight(.semibold)).lineLimit(1)
                 .padding(.horizontal, 8).frame(minWidth: 72, minHeight: actionHeight)
                 .foregroundStyle(choosing ? theme.accent : theme.bg)
                 .panel(choosing ? theme.accentDim : theme.accent, theme.accent).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(disabled).opacity(disabled ? 0.45 : 1)
         if choosing {
             button.keepsDraftFocus().accessibilityLabel("取消选择模型").accessibilityIdentifier("cancelModel")
+        } else if item.bridgeReceivedDraft {
+            button.accessibilityLabel("已核对，清空并开始新草稿").accessibilityIdentifier("newDraft")
         } else { button.accessibilityIdentifier("send") }
     }
 
@@ -323,7 +369,7 @@ private struct QuestionnaireCard: View {
     private var question: Question? { questionnaire.questions.indices.contains(page) ? questionnaire.questions[page] : nil }
     private var draft: QuestionDraft { store.questionDraft(for: item.id, questionnaire: questionnaire.id, index: page) }
     private var canEdit: Bool {
-        active && item.online && questionnaire.readOnlyReason == nil && submission?.code != "unsupported_host" &&
+        active && item.online && questionnaire.readOnlyReason == nil && submission?.code != "unsupported_host" && submission?.code != "expired" &&
             status != .pending && status != .accepted && status != .closed
     }
     private var complete: Bool {
@@ -357,21 +403,22 @@ private struct QuestionnaireCard: View {
                     Text("正在提交…").font(.caption).foregroundStyle(theme.yellow)
                     Spacer()
                     if submission?.receiptChecked == true {
-                        Button("查询结果") { Task { await store.refreshQuestionReceipt(for: item.id, questionnaire: questionnaire.id) } }
+                        Button("查询结果") { Task { await store.refreshQuestionReceipt(for: item.id, questionnaire: questionnaire.id, force: true) } }
                             .disabled(!item.online).frame(minHeight: 44)
                     }
                 }
             case .unknown:
                 HStack {
-                    Text(active ? (submission?.receiptChecked == true ? "结果未知" : "未确认是否送达") : "问卷已结束，答复结果未确认")
+                    Text(submission?.code == "expired" ? "回执已过期，请核对电脑上的结果" : active ? (submission?.receiptChecked == true ? "结果未知" : "未确认是否送达") : "问卷已结束，答复结果未确认")
                         .font(.caption).foregroundStyle(theme.yellow)
-                    Spacer()
-                    Button(active ? (submission?.receiptChecked == true ? "再查回执" : "查询结果") : "查询回执") {
-                        Task { await store.refreshQuestionReceipt(for: item.id, questionnaire: questionnaire.id) }
-                    }.disabled(!item.online).frame(minHeight: 44)
+                    if submission?.code != "expired" {
+                        Button(active ? (submission?.receiptChecked == true ? "再查回执" : "查询结果") : "查询回执") {
+                            Task { await store.refreshQuestionReceipt(for: item.id, questionnaire: questionnaire.id, force: true) }
+                        }.disabled(!item.online).frame(minHeight: 44)
+                    }
                 }
             case .rejected:
-                Text(receiptMessage(submission?.code)).font(.caption).foregroundStyle(theme.red)
+                Text(submission?.rejection ?? receiptMessage(submission?.code)).font(.caption).foregroundStyle(theme.red)
             case nil: EmptyView()
             }
             if let question, canEdit {
@@ -389,32 +436,15 @@ private struct QuestionnaireCard: View {
                             Text("自定义回答").frame(maxWidth: .infinity, alignment: .leading)
                         }.padding(.horizontal, 8).frame(minHeight: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("自定义回答")
+                        .accessibilityIdentifier("questionnaireCustom")
                         .accessibilityAddTraits(draft.customSelected ? .isSelected : [])
                     if draft.customSelected {
                         TextField("填写回答", text: customTextBinding, axis: .vertical)
                             .lineLimit(2...5).padding(9).background(theme.bg).accessibilityLabel("自定义回答内容")
-                            .keepsDraftFocus()
+                            .accessibilityIdentifier("questionnaireCustomAnswer").keepsDraftFocus()
                     }
                 }.background(theme.surface2.opacity(0.55))
-                HStack(spacing: 8) {
-                    Button("‹ 上题") { store.setQuestionPage(max(0, page - 1), for: item.id, questionnaire: questionnaire.id) }
-                        .disabled(page == 0).frame(minHeight: 44)
-                    Spacer()
-                    if page + 1 < questionnaire.questions.count {
-                        Button("下一题 ›") { store.setQuestionPage(page + 1, for: item.id, questionnaire: questionnaire.id) }
-                            .frame(minHeight: 44)
-                    } else {
-                        Button { Task { await store.submitQuestion(questionnaire.id, for: item.id) } } label: {
-                            Label(status == .unknown && submission?.receiptChecked == true ? "使用新请求重试" : "提交选择", systemImage: "arrow.up.circle.fill")
-                                .frame(minHeight: 44).padding(.horizontal, 10).foregroundStyle(theme.bg).background(theme.accent)
-                        }.buttonStyle(.plain).disabled(!complete || !item.online || status == .unknown && submission?.receiptChecked != true)
-                            .accessibilityIdentifier("submitQuestion-\(item.index)")
-                    }
-                }.font(.subheadline.weight(.semibold))
-                if questionnaire.questions.count > 1 {
-                    Text(complete ? "所有题目已完成" : "请完成所有题目后提交").font(.caption).foregroundStyle(theme.muted)
-                }
-            } else if let question, active || questionnaire.readOnlyReason != nil {
+            } else if let question {
                 Text(verbatim: question.question).font(.callout).fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                 ForEach(Array(question.options.enumerated()), id: \.offset) { _, option in
@@ -422,6 +452,26 @@ private struct QuestionnaireCard: View {
                         Text(verbatim: option.label).fontWeight(.semibold)
                         Text(verbatim: option.description).font(.caption).foregroundStyle(theme.muted)
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(8).panel(theme.surface2, theme.border)
+                }
+            }
+            if question != nil && (canEdit || questionnaire.questions.count > 1) {
+                HStack(spacing: 8) {
+                    Button("‹ 上题") { store.setQuestionPage(max(0, page - 1), for: item.id, questionnaire: questionnaire.id) }
+                        .disabled(page == 0).frame(minHeight: 44).accessibilityIdentifier("previousQuestion")
+                    Spacer()
+                    if page + 1 < questionnaire.questions.count {
+                        Button("下一题 ›") { store.setQuestionPage(page + 1, for: item.id, questionnaire: questionnaire.id) }
+                            .frame(minHeight: 44).accessibilityIdentifier("nextQuestion")
+                    } else if canEdit {
+                        Button { Task { await store.submitQuestion(questionnaire.id, for: item.id) } } label: {
+                            Label(status == .unknown && submission?.receiptChecked == true ? "使用新请求重试" : "提交选择", systemImage: "arrow.up.circle.fill")
+                                .frame(minHeight: 44).padding(.horizontal, 10).foregroundStyle(theme.bg).background(theme.accent)
+                        }.buttonStyle(.plain).disabled(!complete || !item.online || status == .unknown && submission?.receiptChecked != true)
+                            .accessibilityIdentifier("submitQuestion-\(item.index)")
+                    }
+                }.font(.subheadline.weight(.semibold))
+                if canEdit && questionnaire.questions.count > 1 {
+                    Text(complete ? "所有题目已完成" : "请完成所有题目后提交").font(.caption).foregroundStyle(theme.muted)
                 }
             }
         }.font(.system(.body, design: .monospaced)).padding(10)
@@ -603,15 +653,16 @@ private struct CommandPopup: View {
 
 private struct BroadcastForm: View {
     @ObservedObject var store: SessionStore
-    let finish: (String) -> Void
+    @ViewState private var attempts: [UUID: PendingInput] = [:]
+    @ViewState private var report = ""
     @Environment(\.dismiss) private var dismiss
     @ViewState private var excluded: Set<UUID> = []
     @ViewState private var text = "先停下手头操作，总结当前状态"
     @ViewState private var sending = false
     // Freeze recipients at presentation; a later connection must not silently join this send.
     @ViewState private var recipients: [UUID]
-    init(store: SessionStore, finish: @escaping (String) -> Void) {
-        self.store = store; self.finish = finish
+    init(store: SessionStore) {
+        self.store = store
         _recipients = ViewState(initialValue: store.liveSessions.map(\.id))
     }
     private var online: [PairedSession] { store.liveSessions.filter { recipients.contains($0.id) } }
@@ -626,8 +677,10 @@ private struct BroadcastForm: View {
                     })).padding(8).panel(store.theme.bg, store.theme.border)
                 }
                 TextField("输入群发指令…", text: $text, axis: .vertical).padding(10).panel(store.theme.bg, store.theme.borderStrong)
+                    .onChange(of: text) { attempts.removeAll(); report = "" }
+                if !report.isEmpty { Text(report).font(.caption) }
                 Button("发送到选中会话") { Task { await send() } }.buttonStyle(.borderedProminent)
-                    .disabled(sending || targets.isEmpty || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(sending || targets.allSatisfy { attempts[$0.id]?.received == true } || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityIdentifier("broadcastSend")
             }.padding().disabled(sending)
         }.font(.callout.monospaced()).presentationDetents([.medium, .large]).presentationBackground(store.theme.surface)
@@ -638,13 +691,18 @@ private struct BroadcastForm: View {
         let selected = targets, message = text
         sending = true
         var failed: [String] = []
-        for target in selected {
-            do { try await target.client.send(message, id: UUID(), to: target.snapshot, deliverAs: target.deliverMode) }
-            catch { failed.append(target.name) }
+        for target in selected where attempts[target.id]?.received != true {
+            var input = attempts[target.id] ?? PendingInput(text: message, id: UUID(), mode: target.deliverMode, commandOnly: false)
+            attempts[target.id] = input
+            do {
+                try await target.client.send(message, id: input.id, to: target.snapshot, deliverAs: input.mode)
+                input.received = true; attempts[target.id] = input
+            } catch { failed.append(target.name) }
         }
-        let result = "已送达 \(selected.count - failed.count)/\(selected.count) 个会话。"
+        let count = selected.filter { attempts[$0.id]?.received == true }.count
+        report = "桥接已收到 \(count)/\(selected.count) 份，Pi 执行情况请核对各自对话。"
+        if !failed.isEmpty { report += " 未确认：\(failed.joined(separator: "、"))。原文已保留。" }
         sending = false
-        finish(failed.isEmpty ? result : result + "请核对：\(failed.joined(separator: "、"))。")
     }
 }
 
@@ -669,12 +727,13 @@ private extension SessionView {
         case "tool":
             let parts = line.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             let running = line.state == "running", failed = line.state == "error" || (line.state == nil && parts.first?.hasSuffix(" · 失败") == true)
-            let color = running ? theme.yellow : (failed ? theme.red : theme.green)
+            let stopped = line.state == "stopped"
+            let color = stopped ? theme.muted : running ? theme.yellow : (failed ? theme.red : theme.green)
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(expanded ? "▾" : "▸"); Text("→ \(line.tool ?? String(parts.first ?? "工具"))").bold().lineLimit(1)
                     if line.tool == "bash", parts.first?.hasPrefix("$ ") == true { Text(String(parts[0])).lineLimit(1).foregroundStyle(theme.muted) }
-                    Spacer(); Text("\(running ? "运行中" : (failed ? "失败" : "完成")) · \(expanded ? "收起" : "2行")").foregroundStyle(color)
+                    Spacer(); Text("\(stopped ? "已停止" : running ? "运行中" : (failed ? "失败" : "完成")) · \(expanded ? "收起" : "2行")").foregroundStyle(color)
                 }
                 if parts.count > 1 {
                     Text(verbatim: String(parts[1])).lineLimit(expanded ? nil : 2).textSelection(.enabled).foregroundStyle(theme.muted)

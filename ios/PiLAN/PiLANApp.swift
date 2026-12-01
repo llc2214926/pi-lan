@@ -273,7 +273,7 @@ struct SplitView: View {
                             Text("[\(item.index)] \(item.name)").bold().lineLimit(1)
                             if let branch = item.snapshot.branch { Text(branch).lineLimit(1).foregroundStyle(theme.dim) }
                             Spacer(minLength: 2); sessionBadge(item, theme)
-                            if let questionnaire = item.selectedQuestionnaire, item.snapshot.questionnaires?.contains(where: { $0.id == questionnaire.id }) == true {
+                            if let questionnaire = item.snapshot.questionnaires?.first {
                                 Chip("待回答 \(item.snapshot.questionnaires?.count ?? 0)", theme.yellow) {
                                     store.selectQuestionnaire(questionnaire.id, for: id); store.select(id); store.screen = .chat
                                 }.accessibilityLabel("打开待回答问卷")
@@ -306,7 +306,10 @@ struct SplitView: View {
                             TextField("发给 \(item.name)…", text: store.draft(for: id))
                                 .accessibilityIdentifier("paneDraft-\(item.index)")
                                 .onSubmit { Task { await store.submit(id) } }
-                            Chip(modelQuery(item.draft) == nil ? "发" : "选模型", theme.accent) { Task { await store.submit(id) } }
+                            Chip(item.bridgeReceivedDraft ? "新草稿" : modelQuery(item.draft) == nil ? "发" : "选模型", theme.accent) {
+                                if item.bridgeReceivedDraft { store.draft(for: id).wrappedValue = "" }
+                                else { Task { await store.submit(id) } }
+                            }
                                 .disabled(item.submitting || item.draft.isEmpty).accessibilityIdentifier("paneSend-\(item.index)")
                         }.padding(6).background(theme.bg)
                     }.panel(theme.surface, store.activeSessionID == id ? theme.accent : theme.border)

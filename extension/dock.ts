@@ -1,6 +1,8 @@
 import type { ExtensionUIContext, ExtensionWidgetOptions } from "@earendil-works/pi-coding-agent";
 import { replaceControlCharacters, stripTerminalSequences, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 
+import { clipText } from "./text.ts";
+
 type Placement = "aboveEditor" | "belowEditor";
 type DockLine = { text: string; cls?: string };
 type DockBlock = { key: string; placement: Placement; title: string; lines: DockLine[] };
@@ -76,7 +78,7 @@ function summarize(id: string, rev: number, samples: Sample[], footer: Status[])
   return { summary, chips };
 }
 function cleanRows(raw: readonly string[]) {
-  return raw.slice(0, 16).map(plain).filter(row => row.trim()).map(row => row.slice(0, 352));
+  return raw.slice(0, 16).map(plain).filter(row => row.trim()).map(row => clipText(row, 352));
 }
 function fingerprint(samples: Sample[], footer: Status[]) {
   return semantic([...samples.map(w => [w.key, w.placement, ...w.rows].join("\n")), ...footer.map(s => s.join("\n"))].join("\0"));
@@ -198,7 +200,7 @@ export function observeDock(ui: ExtensionUIContext, id: string) {
       footer = [];
       for (const [key, value] of statuses) {
         const text = plain(value).trim();
-        if (text) footer.push([key.slice(0, 96), text.slice(0, 352)]);
+        if (text) footer.push([clipText(key, 96), clipText(text, 352)]);
         if (footer.length >= 16) break;
       }
       const fp = fingerprint(samples, footer);

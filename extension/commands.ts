@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type AutocompleteItem, type AutocompleteProvider, type EditorComponent, type TUI } from "@earendil-works/pi-tui";
 import { RequestError, type NativeInput, type PreparedInput } from "./bridge.ts";
+import { clipText } from "./text.ts";
 
 export type CommandItem = { name: string; description: string; argumentHint?: string; source?: string };
 type CommandMenu = { prefix: string; items: CommandItem[]; offset: number; selectedIndex: number; total: number };
@@ -38,7 +39,7 @@ type MenuEditor = Partial<Pick<EditorComponent, "onSubmit" | "getText">> & {
   autocompleteList?: { filteredItems: AutocompleteItem[]; selectedIndex: number; getVisibleRange(): { startIndex: number; endIndex: number } };
 };
 const namePattern = /^[^\s/\p{Cc}]{1,256}$/u;
-const clean = (s: string) => stripTerminalSequences(s).split(/[\r\n]/, 1)[0].replace(/\p{Cc}/gu, " ").trim().slice(0, 512);
+const clean = (s: string) => clipText(stripTerminalSequences(s).split(/[\r\n]/, 1)[0].replace(/\p{Cc}/gu, " ").trim(), 512);
 
 function directoryItem(item: AutocompleteItem, argumentHint?: string): CommandItem[] {
   if (typeof item?.value !== "string" || !namePattern.test(item.value)) return [];
@@ -74,6 +75,7 @@ export function observeCommands(ui: ExtensionUIContext) {
   let upstream: AutocompleteProvider | undefined, loading: AutocompleteProvider | undefined, abort: AbortController | undefined;
   let focused: (() => MenuEditor | undefined) | undefined, main: MenuEditor | undefined;
   let commands: CommandItem[] | undefined, known = new Map<string, CommandItem>(), fingerprint = "", rev = 0;
+  let retryAt = Infinity;
   ui.addAutocompleteProvider?.(provider => {
     upstream = provider; loading = undefined; abort?.abort();
     return provider;
@@ -83,19 +85,20 @@ export function observeCommands(ui: ExtensionUIContext) {
     const editor = focused?.();
     if (editor?.autocompleteProvider && (editor.autocompleteProvider === upstream || editor.autocompleteProvider === main?.autocompleteProvider)) main = editor;
     const provider = main?.autocompleteProvider ?? upstream;
-    if (!provider || loading === provider) return;
-    loading = provider; abort?.abort(); commands = undefined;
+    if (!provider || (loading === provider && performance.now() < retryAt)) return;
+    loading = provider; retryAt = Infinity; abort?.abort(); commands = undefined;
     const controller = new AbortController(); abort = controller;
-    // Query only the bare slash, once per installed provider. Slow or unsupported providers never block chat polls.
+    // Keep a successful directory. On failure the next poll can retry without a hot loop.
     void Promise.resolve().then(() => provider.getSuggestions(["/"], 0, 1, { signal: controller.signal })).then(result => {
-      if (controller.signal.aborted || result?.prefix !== "/") return;
+      if (controller.signal.aborted) return;
+      if (result?.prefix !== "/") { retryAt = performance.now() + 2000; return; }
       const raw = (provider as { commands?: { name?: string; argumentHint?: string }[] }).commands;
       const hints = new Map(Array.isArray(raw) ? raw.filter(c => c.name && c.argumentHint).map(c => [c.name, clean(c.argumentHint!)]) : []);
       const next = result.items.flatMap(item => directoryItem(item, hints.get(item.value)));
       const signature = JSON.stringify(next);
       if (signature !== fingerprint) { fingerprint = signature; rev++; }
       commands = next; known = new Map(next.map(c => [c.name, c]));
-    }).catch(() => { /* An incompatible provider disables suggestions, not the session. */ });
+    }).catch(() => { if (!controller.signal.aborted) retryAt = performance.now() + 2000; });
   }
   return {
     attach(tui: TUI) {

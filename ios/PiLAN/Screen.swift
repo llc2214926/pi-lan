@@ -60,6 +60,19 @@ struct QuestionSubmission {
     var summary: String
     var code: String?
     var receiptChecked = false
+    var rejection: String?
+    var expires = Date().addingTimeInterval(600)
+    var nextReceiptCheck = Date.distantPast
+    var checkingReceipt = false
+    var unresolved: Bool { status == .pending || status == .unknown }
+}
+
+struct PendingInput {
+    let text: String
+    let id: UUID
+    let mode: DeliverMode
+    let commandOnly: Bool
+    var received = false
 }
 
 struct PairedSession: Identifiable {
@@ -71,39 +84,16 @@ struct PairedSession: Identifiable {
     var questionPages: [String: Int] = [:]
     var selectedQuestionnaireID: String?
     var questionSubmissions: [String: [QuestionSubmission]] = [:]
-    var completedQuestionnaires: [String: Questionnaire] = [:]
+    var completedQuestionnaires: [Questionnaire] = []
     var snapshot: Snapshot {
         didSet {
-            if snapshot.id != oldValue.id || snapshot.commandsRev != oldValue.commandsRev { commandDirectory = nil }
-            guard snapshot.id == oldValue.id else {
+            if !snapshot.sameSession(as: oldValue) || snapshot.commandsRev != oldValue.commandsRev { commandDirectory = nil }
+            guard snapshot.sameSession(as: oldValue) else {
                 expandedSegments.removeAll(); questionDrafts.removeAll(); questionPages.removeAll()
                 selectedQuestionnaireID = nil; questionSubmissions.removeAll(); completedQuestionnaires.removeAll(); return
             }
-            let active = Set(snapshot.questionnaires ?? [])
-            if snapshot.questionnairesRev == nil {
-                for questionnaire in oldValue.questionnaires ?? [] {
-                    completedQuestionnaires[questionnaire.id] = Questionnaire(toolCallId: questionnaire.toolCallId,
-                        questions: questionnaire.questions, readOnlyReason: "当前扩展不支持问卷同步，无法确认状态。")
-                }
-            } else {
-                for questionnaire in oldValue.questionnaires ?? [] where !active.contains(questionnaire) {
-                    completedQuestionnaires[questionnaire.id] = questionnaire
-                    if questionSubmissions[questionnaire.id] == nil {
-                        questionSubmissions[questionnaire.id] = [QuestionSubmission(requestID: "", status: .closed, summary: "", code: nil)]
-                    } else if let last = questionSubmissions[questionnaire.id]?.indices.last {
-                        if questionSubmissions[questionnaire.id]?[last].status == .pending {
-                            questionSubmissions[questionnaire.id]?[last].status = .unknown
-                            questionSubmissions[questionnaire.id]?[last].receiptChecked = false
-                        } else if questionSubmissions[questionnaire.id]?[last].status != .accepted && questionSubmissions[questionnaire.id]?[last].status != .unknown {
-                            questionSubmissions[questionnaire.id]?[last].status = .closed
-                        }
-                    }
-                }
-                for questionnaire in active { completedQuestionnaires.removeValue(forKey: questionnaire.id) }
-            }
-            while completedQuestionnaires.count > 8, let key = completedQuestionnaires.keys.first { completedQuestionnaires.removeValue(forKey: key) }
-            if selectedQuestionnaireID == nil || !visibleQuestionnaires.contains(where: { $0.id == selectedQuestionnaireID }) {
-                selectedQuestionnaireID = visibleQuestionnaires.first?.id
+            if snapshot.questionnaires != oldValue.questionnaires || (snapshot.questionnairesRev == nil) != (oldValue.questionnairesRev == nil) {
+                reconcileQuestions(previous: oldValue.questionnaires ?? [])
             }
             guard let old = oldValue.live, old.id != snapshot.live?.id || old.time != snapshot.live?.time,
                   expandedSegments.remove(old.id) != nil, let time = old.time else { return }
@@ -121,10 +111,15 @@ struct PairedSession: Identifiable {
     var menuCommand: String?
     var draft = "" {
         didSet {
+            if draft != oldValue && (draft.isEmpty || pending?.received == true) {
+                if pending?.received == true { notice = "" } // That notice described the draft being replaced.
+                pending = nil
+            }
             if let menuCommand, draft.split(maxSplits: 1, whereSeparator: \.isWhitespace).first != "/\(menuCommand)" { self.menuCommand = nil }
         }
     }
-    var pending: (text: String, id: UUID)?
+    var pending: PendingInput?
+    var bridgeReceivedDraft: Bool { pending?.received == true && pending?.text == draft }
     var submitting = false
     var notice = ""
     var deliverMode: DeliverMode = .steer
@@ -133,11 +128,42 @@ struct PairedSession: Identifiable {
     // A cached snapshot (including its menu) isn't live until the replacement connection revalidates it.
     var commandsValidated = true
     var commandsRev: Int? { online && commandsValidated ? snapshot.commandsRev : nil }
-    var visibleQuestionnaires: [Questionnaire] {
-        let active = snapshot.questionnaires ?? []
-        return active + completedQuestionnaires.values.filter { question in
-            !active.contains(where: { $0.id == question.id })
-        }.sorted { $0.id < $1.id }
+    var visibleQuestionnaires: [Questionnaire] { (snapshot.questionnaires ?? []) + completedQuestionnaires.reversed() }
+
+    private mutating func reconcileQuestions(previous: [Questionnaire]) {
+        let active = snapshot.questionnaires ?? [], ids = Set(active.map(\.id))
+        completedQuestionnaires.removeAll { ids.contains($0.id) }
+        for form in previous where !ids.contains(form.id) {
+            questionDrafts.removeValue(forKey: form.id)
+            let supported = snapshot.questionnairesRev != nil
+            completedQuestionnaires.append(supported ? form : Questionnaire(toolCallId: form.id, questions: form.questions,
+                readOnlyReason: "当前扩展不支持问卷同步，无法确认状态。"))
+            if supported && questionSubmissions[form.id] == nil {
+                questionSubmissions[form.id] = [QuestionSubmission(requestID: "", status: .closed, summary: "")]
+            } else if let index = questionSubmissions[form.id]?.indices.last, questionSubmissions[form.id]?[index].status == .pending {
+                questionSubmissions[form.id]?[index].status = .unknown
+            }
+        }
+        while completedQuestionnaires.count > 8 {
+            let id = completedQuestionnaires.removeFirst().id
+            questionPages.removeValue(forKey: id)
+            questionSubmissions.removeValue(forKey: id)
+        }
+        if !active.contains(where: { $0.id == selectedQuestionnaireID }) {
+            selectedQuestionnaireID = active.first?.id ?? selectedQuestionnaire?.id
+        }
+    }
+
+    mutating func applyReceipt(_ receipt: QuestionReceipt, form: String, checked: Bool, rejection: String? = nil) {
+        let status = QuestionSubmissionStatus(rawValue: receipt.status) ?? .unknown
+        guard let index = questionSubmissions[form]?.firstIndex(where: { $0.requestID == receipt.requestId }),
+              var attempt = questionSubmissions[form]?[index], attempt.unresolved else { return }
+        if checked && attempt.status == .pending && status == .unknown && receipt.code != "expired" { return }
+        attempt.status = status
+        attempt.code = receipt.code; attempt.rejection = rejection; attempt.checkingReceipt = false
+        if status == .unknown { attempt.nextReceiptCheck = Date().addingTimeInterval(10) }
+        attempt.receiptChecked = checked || attempt.receiptChecked
+        questionSubmissions[form]?[index] = attempt
     }
     var selectedQuestionnaire: Questionnaire? {
         visibleQuestionnaires.first(where: { $0.id == selectedQuestionnaireID }) ?? visibleQuestionnaires.first
@@ -145,9 +171,13 @@ struct PairedSession: Identifiable {
 
     mutating func markQuestionReceiptsUnknown() {
         for key in questionSubmissions.keys {
-            guard let last = questionSubmissions[key]?.indices.last, questionSubmissions[key]?[last].status == .pending else { continue }
-            questionSubmissions[key]?[last].status = .unknown
-            questionSubmissions[key]?[last].receiptChecked = false
+            for index in questionSubmissions[key]!.indices {
+                questionSubmissions[key]?[index].checkingReceipt = false
+                if questionSubmissions[key]?[index].status == .pending {
+                    questionSubmissions[key]?[index].status = .unknown
+                    questionSubmissions[key]?[index].receiptChecked = false
+                }
+            }
         }
     }
     mutating func interruptConnection() {
@@ -190,6 +220,7 @@ final class SessionStore: ObservableObject {
     @Published private(set) var splitSessionIDs: [UUID] = []
     @Published var isDarkTheme = true
     var watchedDock: UUID?
+    private var nextReceiptSweep: [UUID: Date] = [:]
     private var nextIndex = 1
 
     var theme: TUITheme { TUITheme(dark: isDarkTheme) }
@@ -209,8 +240,11 @@ final class SessionStore: ObservableObject {
         try Task.checkCancellation()
         guard let value else { throw LANFailure("未收到会话。") }
         let alias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
-        // The authenticated session ID, not its transient IP, identifies this Pi session.
-        if let index = sessions.firstIndex(where: { $0.client.pair == client.pair || $0.snapshot.id == value.id }) {
+        // A transcript can be open in two independent terminals. Legacy hosts may only reuse the exact link.
+        if let exact = sessions.first(where: { $0.client.pair == client.pair }), !value.sameSession(as: exact.snapshot) {
+            client.close(); throw LANFailure("该链接的会话身份已变化，请在电脑重新开启共享。")
+        }
+        if let index = sessions.firstIndex(where: { value.sameSession(as: $0.snapshot) && ($0.client.pair == client.pair || value.instanceId != nil) }) {
             sessions[index].markQuestionReceiptsUnknown()
             sessions[index].client.close()
             sessions[index].dockDetails = nil; sessions[index].commandDirectory = nil; sessions[index].commandsValidated = true
@@ -237,7 +271,7 @@ final class SessionStore: ObservableObject {
             guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) else { return }
             if let value {
                 let previous = sessions[currentIndex].snapshot
-                guard value.id == previous.id else { throw LANFailure("原会话已更换，请重新扫码。") }
+                guard value.sameSession(as: previous) else { throw LANFailure("原会话已更换，请重新扫码。") }
                 if !visibleIDs.contains(id) && (previous.messages.last?.id != value.messages.last?.id || previous.live != value.live) {
                     sessions[currentIndex].unread = true
                 }
@@ -246,7 +280,7 @@ final class SessionStore: ObservableObject {
             sessions[currentIndex].commandsValidated = true
             sessions[currentIndex].etag = tag ?? sessions[currentIndex].etag
             sessions[currentIndex].manualDisconnect = false; sessions[currentIndex].disconnectReason = nil; sessions[currentIndex].submitting = false
-            await refreshQuestionReceipts(for: id)
+
             guard let latestIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.online }) else { return }
             if !quiet { sessions[latestIndex].notice = "已重新连接。" }
             syncSplitPanes()
@@ -274,6 +308,7 @@ final class SessionStore: ObservableObject {
     }
 
     func delete(_ id: UUID) {
+        nextReceiptSweep.removeValue(forKey: id)
         sessions.first { $0.id == id }?.client.close()
         sessions.removeAll { $0.id == id }
         if activeSessionID == id { activeSessionID = liveSessions.first?.id ?? sessions.first?.id }
@@ -331,28 +366,45 @@ final class SessionStore: ObservableObject {
         sessions[session].questionPages[questionnaire] = page
     }
     func refreshQuestionReceipts(for id: UUID) async {
-        guard let session = sessions.first(where: { $0.id == id }) else { return }
-        let pending = session.questionSubmissions.flatMap { key, attempts in
-            attempts.filter { $0.status == .unknown || $0.status == .pending }.map { (key, $0.requestID) }
+        guard let item = sessions.first(where: { $0.id == id && $0.online }),
+              Date() >= nextReceiptSweep[id, default: .distantPast] else { return }
+        nextReceiptSweep[id] = Date().addingTimeInterval(10)
+        let ids = item.questionSubmissions.flatMap { form, attempts in
+            attempts.filter { $0.unresolved && $0.code != "expired" && $0.expires > Date() }
+                .map { (expires: $0.expires, form: form, request: $0.requestID) }
         }
-        for (key, requestID) in pending { await refreshQuestionReceipt(for: id, questionnaire: key, requestID: requestID) }
+        for entry in ids.sorted(by: { $0.expires < $1.expires }).prefix(2) {
+            guard !Task.isCancelled, sessions.contains(where: { $0.id == id && $0.client === item.client && $0.online }) else { return }
+            await refreshQuestionReceipt(for: id, questionnaire: entry.form, requestID: entry.request)
+        }
     }
-    func refreshQuestionReceipt(for id: UUID, questionnaire: String, requestID: String? = nil) async {
-        guard let sessionIndex = sessions.firstIndex(where: { $0.id == id }),
-              let attempts = sessions[sessionIndex].questionSubmissions[questionnaire],
-              let submission = requestID.flatMap({ id in attempts.first(where: { $0.requestID == id }) }) ?? attempts.last(where: { $0.status == .unknown || $0.status == .pending }),
-              submission.status == .unknown || submission.status == .pending else { return }
-        let client = sessions[sessionIndex].client, sessionID = sessions[sessionIndex].snapshot.id
+    func refreshQuestionReceipt(for id: UUID, questionnaire: String, requestID: String? = nil, force: Bool = false) async {
+        // Without a request ID, check the newest attempt: that is the one the card shows.
+        guard let index = sessions.firstIndex(where: { $0.id == id && $0.online }),
+              let attemptIndex = sessions[index].questionSubmissions[questionnaire]?.lastIndex(where: {
+                  $0.unresolved && (requestID == nil || $0.requestID == requestID)
+              }), let attempt = sessions[index].questionSubmissions[questionnaire]?[attemptIndex],
+              Date() >= attempt.nextReceiptCheck || force, !attempt.checkingReceipt else { return }
+        let client = sessions[index].client
+        if attempt.expires <= Date() {
+            sessions[index].questionSubmissions[questionnaire]?[attemptIndex].status = .unknown
+            sessions[index].questionSubmissions[questionnaire]?[attemptIndex].code = "expired"
+            sessions[index].questionSubmissions[questionnaire]?[attemptIndex].rejection = "回执已过期。请先确认电脑上的答复结果，再决定是否重试。"
+            sessions[index].questionSubmissions[questionnaire]?[attemptIndex].receiptChecked = true
+            return
+        }
+        sessions[index].questionSubmissions[questionnaire]?[attemptIndex].checkingReceipt = true
         do {
-            let receipt = try await client.questionReceipt(submission.requestID)
-            guard let index = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.snapshot.id == sessionID }),
-                  receipt.requestId == submission.requestID,
-                  let attempt = sessions[index].questionSubmissions[questionnaire]?.firstIndex(where: { $0.requestID == receipt.requestId }) else { return }
-            let status = QuestionSubmissionStatus(rawValue: receipt.status) ?? .unknown
-            sessions[index].questionSubmissions[questionnaire]?[attempt].status = status
-            sessions[index].questionSubmissions[questionnaire]?[attempt].code = receipt.code
-            sessions[index].questionSubmissions[questionnaire]?[attempt].receiptChecked = true
-        } catch { }
+            let receipt = try await client.questionReceipt(attempt.requestID)
+            guard receipt.requestId == attempt.requestID,
+                  let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.online }) else { return }
+            sessions[currentIndex].applyReceipt(receipt, form: questionnaire, checked: true)
+        } catch {
+            guard let current = sessions.firstIndex(where: { $0.id == id && $0.client === client }),
+                  let currentAttempt = sessions[current].questionSubmissions[questionnaire]?.firstIndex(where: { $0.requestID == attempt.requestID }) else { return }
+            sessions[current].questionSubmissions[questionnaire]?[currentAttempt].checkingReceipt = false
+            sessions[current].questionSubmissions[questionnaire]?[currentAttempt].nextReceiptCheck = Date().addingTimeInterval(10)
+        }
     }
     func submitQuestion(_ questionnaireID: String, for id: UUID) async {
         guard let index = sessions.firstIndex(where: { $0.id == id && $0.online }),
@@ -361,7 +413,7 @@ final class SessionStore: ObservableObject {
         let prior = sessions[index].questionSubmissions[questionnaireID] ?? []
         guard !prior.contains(where: { $0.status == .accepted }),
               prior.last?.status != .pending,
-              prior.last?.status != .unknown || prior.last?.receiptChecked == true else { return }
+              prior.last?.status != .unknown || prior.last?.receiptChecked == true && prior.last?.code != "expired" else { return }
         let item = sessions[index], client = item.client, sessionID = item.snapshot.id
         var answers: [QuestionAnswerEntry] = [], summaries: [String] = []
         for (questionIndex, question) in questionnaire.questions.enumerated() {
@@ -378,23 +430,16 @@ final class SessionStore: ObservableObject {
         attempts.append(QuestionSubmission(requestID: requestID, status: .pending,
                                            summary: summaries.joined(separator: " / "), code: nil))
         sessions[index].questionSubmissions[questionnaireID] = Array(attempts.suffix(8))
-        let attemptIndex = sessions[index].questionSubmissions[questionnaireID]!.count - 1
         do {
             let receipt = try await client.answerQuestion(questionnaire, requestID: requestID, answers: answers, sessionID: sessionID)
-            guard let current = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.snapshot.id == sessionID }),
-                  receipt.requestId == requestID else { return }
-            let status = QuestionSubmissionStatus(rawValue: receipt.status) ?? .unknown
-            sessions[current].questionSubmissions[questionnaireID]?[attemptIndex].status = status
-            sessions[current].questionSubmissions[questionnaireID]?[attemptIndex].code = receipt.code
-            sessions[current].questionSubmissions[questionnaireID]?[attemptIndex].receiptChecked = status != .unknown
-            if sessions[current].snapshot.questionnaires?.contains(where: { $0.id == questionnaireID }) != true {
-                sessions[current].completedQuestionnaires[questionnaireID] = questionnaire
-            }
+            guard receipt.requestId == requestID else { throw LANFailure("问卷回执编号不符。") }
+            guard let index = sessions.firstIndex(where: { $0.id == id && $0.client === client }) else { return }
+            sessions[index].applyReceipt(receipt, form: questionnaireID, checked: receipt.status != "unknown")
         } catch {
-            guard let current = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.snapshot.id == sessionID }) else { return }
-            let snapshot = sessions[current].snapshot
-            let ended = snapshot.questionnairesRev != nil && snapshot.questionnaires?.contains(where: { $0.id == questionnaireID }) != true
-            sessions[current].questionSubmissions[questionnaireID]?[attemptIndex].status = ended ? .closed : .unknown
+            guard let index = sessions.firstIndex(where: { $0.id == id && $0.client === client }) else { return }
+            let refused = (error as? LANFailure)?.refusal != nil
+            sessions[index].applyReceipt(QuestionReceipt(requestId: requestID, status: refused ? "rejected" : "unknown", code: nil),
+                                     form: questionnaireID, checked: false, rejection: refused ? error.localizedDescription : nil)
         }
     }
 
@@ -437,6 +482,7 @@ final class SessionStore: ObservableObject {
         guard let index = sessions.firstIndex(where: { $0.id == id && $0.online && !$0.submitting }) else { return }
         let item = sessions[index], text = item.draft
         if let picked, text != "/\(picked)" { return } // A later edit must not be submitted by the menu tap.
+        if !stop && item.bridgeReceivedDraft { return }
         // The split composer opens the same picker; never send its command as a prompt.
         if !stop, modelQuery(text) != nil { select(id); screen = .chat; return }
         sessions[index].submitting = true; sessions[index].notice = ""
@@ -444,16 +490,13 @@ final class SessionStore: ObservableObject {
             let result: String
             if stop { try await item.client.abort(); result = "已请求停止本轮。" }
             else {
-                let key = item.pending.flatMap { $0.text == text ? $0.id : nil } ?? UUID()
-                sessions[index].pending = (text, key)
-                let kind = try await item.client.send(text, id: key, to: item.snapshot, deliverAs: item.deliverMode, commandOnly: item.menuCommand != nil)
-                result = kind == .command ? "命令已提交给 Pi。若需选择或确认，请在电脑上操作。" : "已交给电脑上的 Pi。"
+                let request = item.pending.flatMap { $0.text == text ? $0 : nil } ?? PendingInput(text: text, id: UUID(), mode: item.deliverMode, commandOnly: item.menuCommand != nil)
+                sessions[index].pending = request
+                let kind = try await item.client.send(text, id: request.id, to: item.snapshot, deliverAs: request.mode, commandOnly: request.commandOnly)
+                result = "电脑桥接已收到，尚未确认 Pi 执行。草稿已保留，请核对" + (kind == .command ? "电脑上的命令结果。" : "对话。")
             }
             guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.online && $0.client === item.client }) else { return }
-            if !stop {
-                if sessions[currentIndex].draft == text { sessions[currentIndex].draft = "" }
-                sessions[currentIndex].pending = nil
-            }
+            if !stop { sessions[currentIndex].pending?.received = true }
             sessions[currentIndex].submitting = false; sessions[currentIndex].notice = result
         } catch {
             guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.online && $0.client === item.client }) else { return }
@@ -462,7 +505,8 @@ final class SessionStore: ObservableObject {
     }
 
     func poll(_ item: PairedSession) async {
-        await refreshQuestionReceipts(for: item.id)
+        let receipts = Task { await refreshQuestionReceipts(for: item.id) }
+        defer { receipts.cancel() }
         var tag = item.etag, previous = item.snapshot
         while !Task.isCancelled {
             do {
@@ -471,7 +515,7 @@ final class SessionStore: ObservableObject {
                 guard let index = sessions.firstIndex(where: { $0.id == item.id && $0.online && $0.client === item.client }) else { return }
                 if let next {
                     let old = sessions[index].snapshot
-                    guard old.id == next.id else { throw LANFailure("原会话已更换，请重新扫码。") }
+                    guard old.sameSession(as: next) else { throw LANFailure("原会话已更换，请重新扫码。") }
                     if !visibleIDs.contains(item.id) && (old.messages.last?.id != next.messages.last?.id || old.live != next.live) { sessions[index].unread = true }
                     previous = next
                     sessions[index].snapshot = next; sessions[index].etag = newTag

@@ -4,7 +4,8 @@ import CryptoKit
 
 struct LANFailure: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let refusal: Int?
+    init(_ message: String, refusal: Int? = nil) { self.message = message; self.refusal = refusal }
     var errorDescription: String? { message }
 }
 
@@ -65,11 +66,12 @@ struct DockSummary: Decodable {
 struct DockBlock: Decodable, Equatable { let key, title: String; let meta: String?; let lines: [DockLine]? }
 struct Snapshot: Decodable {
     let id, name: String
+    var instanceId: UUID?
     let busy: Bool
     let messages: [ChatLine]
     let before: String?
-    let live: ChatLine?
-    let activeTools: [ChatLine]?
+    var live: ChatLine?
+    var activeTools: [ChatLine]?
     let host, cwd, branch, model: String?
     let tokens: Int?
     let percent: Double?
@@ -84,6 +86,8 @@ struct Snapshot: Decodable {
     var dockBlocks: [DockBlock]?
     var dockFooter: [String]?
 
+    func sameSession(as other: Snapshot) -> Bool { id == other.id && instanceId == other.instanceId }
+
     var contextLabel: String? {
         guard let tokens else { return nil }
         return [tokens.formatted(.number.notation(.compactName)), percent.map { "\($0.formatted(.number.precision(.fractionLength(0))))%" }]
@@ -97,6 +101,14 @@ struct DockDetails: Decodable {
     let dockSummary: DockSummary?
     let dockBlocks: [DockBlock]?
     let dockFooter: [String]?
+}
+
+private struct StreamDelta: Decodable {
+    let id: String
+    let instanceId: UUID
+    let live: ChatLine?
+    let activeTools: [ChatLine]
+    let dock: DockDetails?
 }
 
 private final class PinnedServer: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -160,7 +172,10 @@ final class LANClient {
         outgoing.setValue(tag, forHTTPHeaderField: "If-None-Match")
         if path == "session", before == nil {
             outgoing.setValue(watching ? "2-open" : "2", forHTTPHeaderField: "X-PiLAN-Dock")
-            if commands == nil && dock != "full" { outgoing.setValue("1", forHTTPHeaderField: "X-PiLAN-Questions") }
+            if commands == nil && dock != "full" {
+                outgoing.setValue("1", forHTTPHeaderField: "X-PiLAN-Questions")
+                outgoing.setValue("1", forHTTPHeaderField: "X-PiLAN-Stream")
+            }
         }
         if body != nil { outgoing.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         // data(for:) creates its task asynchronously. Never invalidate the session in that gap.
@@ -200,6 +215,10 @@ final class LANClient {
     }
 
     private func checkStatus(_ status: Int, path: String, data: Data) throws {
+        if path == "question-answer", [400, 401, 403, 404, 409, 410, 413, 415, 422, 429].contains(status) {
+            let reason = try? JSONDecoder().decode([String: String].self, from: data)
+            throw LANFailure(reason?["error"] ?? "电脑已拒绝本次答复（HTTP \(status)）。", refusal: status)
+        }
         switch status {
         case 200, 202, 304: return
         case 401, 410: throw LANFailure("配对已失效，请在电脑重新执行 /lan 并扫码。")
@@ -211,9 +230,7 @@ final class LANClient {
         case 422 where path == "model":
             let reason = try? JSONDecoder().decode([String: String].self, from: data)
             throw LANFailure(reason?["error"] ?? "模型不可用，请刷新列表。")
-        case 400...429 where path == "question-answer":
-            let reason = try? JSONDecoder().decode([String: String].self, from: data)
-            throw LANFailure(reason?["error"] ?? "问卷答案未被接受，请检查后重试。")
+
         case 409: throw LANFailure("电脑已切换分支，请返回最新消息。")
         case 413: throw LANFailure("消息太长，请分开发送（每条最多 32 KiB）。")
         default: throw LANFailure("电脑拒绝了请求（HTTP \(status)）。")
@@ -252,11 +269,20 @@ final class LANClient {
         let (data, http) = try await request("session", before: before, dock: wantsDelta ? "summary" : nil, watching: watching, tag: tag)
         if http.statusCode == 304 { return (nil, tag) }
         let nextTag = http.value(forHTTPHeaderField: "ETag")
-        if var cached = previous, http.value(forHTTPHeaderField: "X-PiLAN-Delta") == "dock" {
-            let delta = try JSONDecoder().decode(DockDetails.self, from: data)
-            guard delta.id == cached.id else { throw LANFailure("原会话已更换，请重新扫码。") }
-            cached.dockRev = delta.dockRev; cached.dockSummary = delta.dockSummary
-            cached.dockBlocks = nil; cached.dockFooter = nil
+        if let kind = http.value(forHTTPHeaderField: "X-PiLAN-Delta") {
+            guard wantsDelta, var cached = previous else { throw LANFailure("缺少增量所需的会话记录。") }
+            let dock: DockDetails?
+            switch kind {
+            case "dock": dock = try JSONDecoder().decode(DockDetails.self, from: data)
+            case "stream":
+                let stream = try JSONDecoder().decode(StreamDelta.self, from: data)
+                guard stream.id == cached.id, stream.instanceId == cached.instanceId else { throw LANFailure("原会话已更换，请重新扫码。") }
+                cached.live = stream.live; cached.activeTools = stream.activeTools; dock = stream.dock
+            default: throw LANFailure("无法读取此增量，请更新 App。")
+            }
+            if let dock, dock.id != cached.id { throw LANFailure("原会话已更换，请重新扫码。") }
+            if cached.dockRev != dock?.dockRev { cached.dockBlocks = nil; cached.dockFooter = nil }
+            cached.dockRev = dock?.dockRev; cached.dockSummary = dock?.dockSummary
             return (cached, nextTag)
         }
         return (try JSONDecoder().decode(Snapshot.self, from: data), nextTag)
