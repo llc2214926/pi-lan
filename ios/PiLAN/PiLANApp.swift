@@ -78,6 +78,7 @@ struct MainView: View {
     @ViewState private var formID = UUID()
 
     private var theme: TUITheme { store.theme }
+    private enum ConnectionTask: Hashable { case paused, reconnect, poll(ObjectIdentifier) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -111,12 +112,16 @@ struct MainView: View {
         .onChange(of: phase) { _, next in
             if next == .background { store.suspend() }
         }
-        .task(id: phase == .active ? store.liveSessions.map { ObjectIdentifier($0.client) } : nil) {
-            guard phase == .active else { return }
-            let autoRecover = store.offlineSessions.filter { !$0.manualDisconnect && !$0.submitting }.map(\.id)
-            await withTaskGroup(of: Void.self) { group in
-                for id in autoRecover { group.addTask { await store.reconnect(id, quiet: true) } }
-                for item in store.liveSessions { group.addTask { await store.poll(item) } }
+        .background {
+            // One session reconnecting must not cancel another session's poll or retry delay.
+            ForEach(store.sessions) { item in
+                let taskID: ConnectionTask = phase != .active ? .paused : item.online ? .poll(ObjectIdentifier(item.client)) : .reconnect
+                Color.clear.frame(width: 0, height: 0)
+                    .task(id: taskID) {
+                        guard phase == .active else { return }
+                        if item.online { await store.poll(item) }
+                        else if !item.manualDisconnect { await store.reconnect(item.id, quiet: true) }
+                    }
             }
         }
     }

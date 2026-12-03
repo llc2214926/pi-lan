@@ -5,7 +5,10 @@ import CryptoKit
 struct LANFailure: LocalizedError {
     let message: String
     let refusal: Int?
-    init(_ message: String, refusal: Int? = nil) { self.message = message; self.refusal = refusal }
+    let retryable: Bool
+    init(_ message: String, refusal: Int? = nil, retryable: Bool = false) {
+        self.message = message; self.refusal = refusal; self.retryable = retryable
+    }
     var errorDescription: String? { message }
 }
 
@@ -211,10 +214,10 @@ final class LANClient {
                  .serverCertificateHasUnknownRoot, .secureConnectionFailed:
                 throw LANFailure("TLS 指纹或证书校验失败，请重新扫码。")
             case .cannotConnectToHost:
-                throw LANFailure("电脑未接受连接。请检查 Wi-Fi；若已执行 /lan off，请重新开启共享并扫码。")
+                throw LANFailure("电脑未接受连接。请检查 Wi-Fi；若已执行 /lan off，请重新开启共享并扫码。", retryable: true)
             case .notConnectedToInternet, .networkConnectionLost, .timedOut:
-                throw LANFailure("Wi-Fi 不可达或连接超时，恢复同一网络后可重连。")
-            default: throw error
+                throw LANFailure("Wi-Fi 不可达或连接超时，恢复同一网络后可重连。", retryable: true)
+            default: throw LANFailure(error.localizedDescription, retryable: true)
             }
         }
     }
@@ -238,7 +241,7 @@ final class LANClient {
 
         case 409: throw LANFailure("电脑已切换分支，请返回最新消息。")
         case 413: throw LANFailure("消息太长，请分开发送（每条最多 32 KiB）。")
-        default: throw LANFailure("电脑拒绝了请求（HTTP \(status)）。")
+        default: throw LANFailure("电脑拒绝了请求（HTTP \(status)）。", retryable: status == 408 || status == 429 || (500...599).contains(status))
         }
     }
     func models(for sessionID: String) async throws -> [ModelItem] {

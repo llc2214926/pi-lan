@@ -267,32 +267,60 @@ final class SessionStore: ObservableObject {
 
     func reconnect(_ id: UUID, quiet: Bool = false) async {
         guard let index = sessions.firstIndex(where: { $0.id == id && !$0.online && !$0.submitting }) else { return }
-        let client = LANClient(sessions[index].client.pair)
-        sessions[index].client.close(); sessions[index].client = client
         sessions[index].submitting = true
         if !quiet { sessions[index].manualDisconnect = false }
-        do {
-            let (value, tag) = try await client.snapshot(tag: sessions[index].etag)
-            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) else { return }
-            if let value {
-                let previous = sessions[currentIndex].snapshot
-                guard value.sameSession(as: previous) else { throw LANFailure("原会话已更换，请重新扫码。") }
-                if !visibleIDs.contains(id) && (previous.messages.last?.id != value.messages.last?.id || previous.live != value.live) {
-                    sessions[currentIndex].unread = true
+        // shortcut: retries the saved endpoint and credentials; add discovery to survive IP or service rotation.
+        var retrySeconds: Int64 = 1
+        while true {
+            guard let index = sessions.firstIndex(where: { $0.id == id && !$0.online && $0.submitting }) else { return }
+            let previousClient = sessions[index].client
+            let client = LANClient(previousClient.pair)
+            previousClient.close(); sessions[index].client = client
+            do {
+                let (value, tag) = try await client.snapshot(tag: sessions[index].etag)
+                try Task.checkCancellation()
+                guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) else { return }
+                if let value {
+                    let previous = sessions[currentIndex].snapshot
+                    guard value.sameSession(as: previous) else { throw LANFailure("原会话已更换，请重新扫码。") }
+                    if !visibleIDs.contains(id) && (previous.messages.last?.id != value.messages.last?.id || previous.live != value.live) {
+                        sessions[currentIndex].unread = true
+                    }
+                    sessions[currentIndex].snapshot = value
                 }
-                sessions[currentIndex].snapshot = value
-            }
-            sessions[currentIndex].commandsValidated = true
-            sessions[currentIndex].etag = tag ?? sessions[currentIndex].etag
-            sessions[currentIndex].manualDisconnect = false; sessions[currentIndex].disconnectReason = nil; sessions[currentIndex].submitting = false
+                sessions[currentIndex].commandsValidated = true
+                sessions[currentIndex].etag = tag ?? sessions[currentIndex].etag
+                sessions[currentIndex].manualDisconnect = false; sessions[currentIndex].disconnectReason = nil; sessions[currentIndex].submitting = false
 
-            guard let latestIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.online }) else { return }
-            if !quiet { sessions[latestIndex].notice = "已重新连接。" }
-            syncSplitPanes()
-        } catch {
-            client.close()
-            guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) else { return }
-            sessions[currentIndex].submitting = false; sessions[currentIndex].disconnectReason = error.localizedDescription
+                guard let latestIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.online }) else { return }
+                if !quiet { sessions[latestIndex].notice = "已重新连接。" }
+                syncSplitPanes()
+                return
+            } catch {
+                client.close()
+                guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) else { return }
+                sessions[currentIndex].disconnectReason = error.localizedDescription
+                guard !Task.isCancelled, (error as? LANFailure)?.retryable == true else {
+                    sessions[currentIndex].submitting = false
+                    return
+                }
+                do { try await Task.sleep(for: .seconds(retrySeconds)) }
+                catch {
+                    if let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client }) {
+                        sessions[currentIndex].submitting = false
+                    }
+                    return
+                }
+                guard !Task.isCancelled else {
+                    if let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client }) {
+                        sessions[currentIndex].submitting = false
+                    }
+                    return
+                }
+                // Suspension, re-pairing or another retry may have replaced this attempt while it slept.
+                guard sessions.contains(where: { $0.id == id && $0.client === client && !$0.online && $0.submitting }) else { return }
+                retrySeconds = min(retrySeconds * 2, 30)
+            }
         }
     }
 
