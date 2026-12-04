@@ -11,7 +11,7 @@
 **从 GitHub 安装**（需要 Git）：在 Mac 终端执行：
 
 ```sh
-pi install https://github.com/llc2214926/pi-lan.git
+pi install git:github.com/llc2214926/pi-lan
 ```
 
 **从本地安装**：如果已有源码，在项目根目录执行 `pi install "$PWD"`。
