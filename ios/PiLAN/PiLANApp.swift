@@ -78,7 +78,7 @@ struct MainView: View {
     @ViewState private var formID = UUID()
 
     private var theme: TUITheme { store.theme }
-    private enum ConnectionTask: Hashable { case paused, reconnect, poll(ObjectIdentifier) }
+    private enum ConnectionTask: Hashable { case paused, reconnect(Int), poll(ObjectIdentifier) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -115,7 +115,7 @@ struct MainView: View {
         .background {
             // One session reconnecting must not cancel another session's poll or retry delay.
             ForEach(store.sessions) { item in
-                let taskID: ConnectionTask = phase != .active ? .paused : item.online ? .poll(ObjectIdentifier(item.client)) : .reconnect
+                let taskID: ConnectionTask = phase != .active ? .paused : item.online ? .poll(ObjectIdentifier(item.client)) : .reconnect(item.reconnectRevision)
                 Color.clear.frame(width: 0, height: 0)
                     .task(id: taskID) {
                         guard phase == .active else { return }
@@ -167,7 +167,7 @@ struct MainView: View {
                             if item.unread { Text("NEW").foregroundStyle(theme.green).fontWeight(.bold) }
                         }.font(.system(size: 12, design: .monospaced)).padding(.horizontal, 10).frame(height: 30)
                             .panel(selected ? theme.surface2 : theme.surface, selected ? theme.accent : theme.border)
-                    }.buttonStyle(.plain).accessibilityIdentifier("tab-\(item.index)")
+                    }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : []).accessibilityIdentifier("tab-\(item.index)")
                 }
                 Chip("+ 扫码添加", theme.accent, dashed: true) { store.screen = .scan }
                     .accessibilityIdentifier("scan")
@@ -179,6 +179,16 @@ struct MainView: View {
 struct SessionList: View {
     @ObservedObject var store: SessionStore
     let paste: () -> Void
+    @ViewState private var showingOfflineClearConfirmation = false
+    @ViewState private var offlineIDsToClear: [UUID] = []
+    @ViewState private var aliasSessionID: UUID?
+    @ViewState private var aliasDraft = ""
+    @ViewState private var showingAliasEditor = false
+    @ViewState private var deletionSessionID: UUID?
+    private var offlineIDsStillDisconnected: [UUID] {
+        let offline = Set(store.offlineSessions.map(\.id))
+        return offlineIDsToClear.filter { offline.contains($0) }
+    }
     private var theme: TUITheme { store.theme }
 
     var body: some View {
@@ -194,7 +204,10 @@ struct SessionList: View {
                 HStack {
                     sectionHeader("○ 之前断开的连接", store.offlineSessions.count, theme.muted)
                     if !store.offlineSessions.isEmpty {
-                        Chip("清空已断开", theme.muted) { store.clearOffline() }.accessibilityIdentifier("clearOffline")
+                        Chip("清空已断开", theme.muted) {
+                            offlineIDsToClear = store.offlineSessions.map(\.id)
+                            showingOfflineClearConfirmation = !offlineIDsToClear.isEmpty
+                        }.accessibilityIdentifier("clearOffline")
                     }
                 }
                 if store.offlineSessions.isEmpty { emptyNotice("暂无已断开的连接记录。") }
@@ -202,6 +215,30 @@ struct SessionList: View {
             }.listRowSeparator(.hidden).listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 5, leading: 12, bottom: 5, trailing: 12))
         }.listStyle(.plain).scrollContentBackground(.hidden)
+            .confirmationDialog("清空已断开的连接？", isPresented: $showingOfflineClearConfirmation, titleVisibility: .visible) {
+                if !offlineIDsStillDisconnected.isEmpty {
+                    Button("清空 \(offlineIDsStillDisconnected.count) 条记录", role: .destructive) {
+                        offlineIDsStillDisconnected.forEach { store.delete($0) }
+                        offlineIDsToClear = []
+                    }
+                }
+                Button("取消", role: .cancel) { offlineIDsToClear = [] }
+            } message: {
+                Text("只移除 App 中的断开连接记录，不会删除电脑上的会话。")
+            }
+            .alert("修改本地别名", isPresented: $showingAliasEditor) {
+                TextField("留空恢复电脑名称", text: $aliasDraft)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("aliasField")
+                Button("保存") {
+                    if let id = aliasSessionID { store.setAlias(aliasDraft, for: id) }
+                    aliasSessionID = nil
+                }.disabled(!store.sessions.contains(where: { $0.id == aliasSessionID })).accessibilityIdentifier("aliasSave")
+                Button("取消", role: .cancel) { aliasSessionID = nil }.accessibilityIdentifier("aliasCancel")
+            } message: {
+                if let item = store.sessions.first(where: { $0.id == aliasSessionID }) {
+                    Text("[\(item.index)] \(item.name)：只修改手机上的别名。留空并保存可恢复电脑会话名，不会修改电脑上的名称。")
+                }
+            }
     }
 
     private func hero(_ title: String, _ subtitle: String, primary: Bool, action: @escaping () -> Void) -> some View {
@@ -227,12 +264,20 @@ struct SessionList: View {
     }
     private func card(_ item: PairedSession) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 7) {
-                Circle().fill(item.color(theme)).frame(width: 7, height: 7)
-                Text("[\(item.index)] \(item.name)").font(.system(size: 13, weight: .bold, design: .monospaced)).lineLimit(1)
-                if let branch = item.snapshot.branch { Text(branch).foregroundStyle(theme.blue).lineLimit(1) }
+            HStack(alignment: .top, spacing: 7) {
+                Circle().fill(item.color(theme)).frame(width: 7, height: 7).padding(.top, 6)
+                Button {
+                    aliasSessionID = item.id; aliasDraft = item.alias; showingAliasEditor = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("[\(item.index)] \(item.name)").multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
+                        Image(systemName: "pencil").font(.caption).foregroundStyle(theme.muted).accessibilityHidden(true)
+                    }.font(.system(.subheadline, design: .monospaced).bold()).contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityLabel("修改 \(item.name) 的本地别名").accessibilityIdentifier("rename-\(item.index)")
                 Spacer(minLength: 2); sessionBadge(item, theme)
             }
+            if let branch = item.snapshot.branch { Text(branch).foregroundStyle(theme.blue).lineLimit(1) }
             HStack {
                 Text(item.snapshot.cwd ?? "").truncationMode(.head); Spacer(minLength: 3)
                 Text([item.address, item.snapshot.contextLabel].compactMap { $0 }.joined(separator: " · "))
@@ -245,22 +290,49 @@ struct SessionList: View {
             Text(item.lastPreview).lineLimit(1).foregroundStyle(theme.muted).padding(6)
                 .frame(maxWidth: .infinity, alignment: .leading).panel(theme.bg, theme.border)
             if !item.notice.isEmpty && item.online { Text(item.notice).foregroundStyle(theme.muted) }
-            HStack(spacing: 6) {
-                if item.online {
-                    if item.busy { Chip("■ 停止本轮", theme.red) { Task { await store.submit(item.id, stop: true) } } }
-                    Chip("断开", theme.muted) { store.disconnect(item.id) }.accessibilityIdentifier("disconnect-\(item.index)")
-                } else {
-                    Chip(item.submitting ? "重连中…" : "↻ 重连", theme.green) { Task { await store.reconnect(item.id) } }
-                        .disabled(item.submitting).accessibilityIdentifier("reconnect-\(item.index)")
-                    Chip("扫码更新", theme.accent) { store.screen = .scan }
-                }
-                Chip("删除", theme.red) { store.delete(item.id) }
-                Spacer(minLength: 2)
-                Chip(item.online ? "进入对话 →" : "看离线记录", theme.accent) { store.select(item.id); store.screen = .chat }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) { cardActions(item) }.fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: 6) { cardActions(item) }
             }
-        }.font(.system(size: 11, design: .monospaced)).padding(10)
+        }.font(.system(.footnote, design: .monospaced)).padding(10)
             .panel(theme.surface, item.online && store.activeSessionID == item.id ? theme.accent : theme.border, dashed: !item.online)
-            .swipeActions { Button("删除", role: .destructive) { store.delete(item.id) } }
+            .swipeActions {
+                Button("删除") { deletionSessionID = item.id }
+                    .tint(theme.red).accessibilityLabel("删除 \(item.name) 的连接记录")
+            }
+            .confirmationDialog("删除 \(item.name) 的连接记录？", isPresented: Binding(
+                get: { deletionSessionID == item.id },
+                set: { if !$0 && deletionSessionID == item.id { deletionSessionID = nil } }
+            ), titleVisibility: .visible) {
+                Button("删除记录", role: .destructive) {
+                    if store.sessions.contains(where: { $0.id == item.id }) { store.delete(item.id) }
+                    deletionSessionID = nil
+                }.accessibilityIdentifier("confirmDelete-\(item.index)")
+                Button("取消", role: .cancel) { deletionSessionID = nil }
+                    .accessibilityIdentifier("cancelDelete-\(item.index)")
+            } message: {
+                Text("将移除 App 中这条连接的记录和未发送草稿，不会删除或停止电脑上的会话。")
+            }
+    }
+    @ViewBuilder private func cardActions(_ item: PairedSession) -> some View {
+        if item.online {
+            if item.busy {
+                Chip("■ 停止本轮", theme.red) { Task { await store.submit(item.id, stop: true) } }
+                    .accessibilityLabel("停止 \(item.name) 的本轮操作")
+            }
+            Chip("断开", theme.muted) { store.disconnect(item.id) }
+                .accessibilityLabel("断开 \(item.name)").accessibilityIdentifier("disconnect-\(item.index)")
+        } else {
+            Chip(item.submitting ? "重连中…" : "↻ 重连", theme.green) { Task { await store.reconnect(item.id) } }
+                .disabled(item.submitting).accessibilityLabel("\(item.submitting ? "正在重连" : "重连") \(item.name)")
+                .accessibilityIdentifier("reconnect-\(item.index)")
+            Chip("扫码更新", theme.accent) { store.screen = .scan }
+                .accessibilityLabel("扫码更新 \(item.name) 的连接")
+        }
+        Chip("删除", theme.red) { deletionSessionID = item.id }
+            .accessibilityLabel("删除 \(item.name) 的连接记录").accessibilityIdentifier("delete-\(item.index)")
+        Chip(item.online ? "进入对话 →" : "看离线记录", theme.accent) { store.select(item.id); store.screen = .chat }
+            .accessibilityLabel(item.online ? "进入 \(item.name) 的对话" : "查看 \(item.name) 的离线记录")
     }
 }
 
@@ -336,6 +408,7 @@ struct Chip: View {
     let color: Color
     let dashed: Bool
     let action: () -> Void
+    @ScaledMetric(relativeTo: .footnote) private var scaledHeight = Chip.defaultHeight
     init(_ title: String, _ color: Color, dashed: Bool = false,
          height: CGFloat = Chip.defaultHeight, action: @escaping () -> Void) {
         self.height = height
@@ -343,8 +416,8 @@ struct Chip: View {
     }
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 11, weight: .semibold, design: .monospaced)).lineLimit(1)
-                .padding(.horizontal, 8).frame(minHeight: height).foregroundStyle(color)
+            Text(title).font(.system(.footnote, design: .monospaced).weight(.semibold)).lineLimit(1)
+                .padding(.horizontal, 8).frame(minHeight: max(height, scaledHeight)).foregroundStyle(color)
                 .panel(color.opacity(0.09), color.opacity(0.6), dashed: dashed)
         }.buttonStyle(.plain)
     }

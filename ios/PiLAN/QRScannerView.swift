@@ -8,6 +8,7 @@ struct PairForm: View {
     let scan: () -> Void
     let connected: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     @ViewState private var alias = ""
     @ViewState private var problem = ""
     @ViewState private var connecting = false
@@ -40,7 +41,12 @@ struct PairForm: View {
                 guard connecting else { return }
                 defer { connecting = false }
                 do { try await store.pairAndConnect(link, alias: alias); link = ""; connected() }
-                catch { if !Task.isCancelled { problem = "\(error.localizedDescription) 请确认电脑仍在共享，并已允许本地网络访问。" } }
+                catch {
+                    if !Task.isCancelled {
+                        problem = "\(error.localizedDescription) 请确认电脑仍在共享，并已允许本地网络访问。"
+                        if phase == .active { UIAccessibility.post(notification: .announcement, argument: problem) }
+                    }
+                }
             }
     }
 }
@@ -53,6 +59,7 @@ private struct ClipboardLinkButton: View {
     @Environment(\.scenePhase) private var phase
     @ViewState private var hint = ""
     @ViewState private var invalid = false
+    private let invalidMessage = "剪贴板中没有完整的 Pi LAN 配对链接。"
     var body: some View {
         VStack(alignment: .leading) {
             if !hint.isEmpty {
@@ -62,18 +69,29 @@ private struct ClipboardLinkButton: View {
                         let board = UIPasteboard.general
                         let value = board.string ?? board.url?.absoluteString ?? ""
                         invalid = (try? Pairing(value)) == nil
-                        if !invalid { accept(value) }
+                        if invalid {
+                            if phase == .active { UIAccessibility.post(notification: .announcement, argument: invalidMessage) }
+                        } else { accept(value) }
                     }
                 }.padding(8).panel(theme.greenBg, theme.green.opacity(0.5))
             }
-            if invalid { Text("剪贴板中没有完整的 Pi LAN 配对链接。").font(.caption).foregroundStyle(theme.red) }
+            if invalid { Text(invalidMessage).font(.caption).foregroundStyle(theme.red) }
         }.task(id: phase) {
             guard phase == .active else { return }
-            let board = UIPasteboard.general
-            let patterns = try? await board.detectedPatterns(for: [\.probableWebURL])
-            if board.hasURLs || patterns?.isEmpty == false { hint = "剪贴板发现链接" }
-            else { hint = board.hasStrings ? "可从剪贴板添加配对链接" : "" }
+            await refreshHint()
+        }.onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+            guard phase == .active else { return }
+            Task { await refreshHint() }
         }
+    }
+
+    private func refreshHint() async {
+        guard phase == .active else { return }
+        let board = UIPasteboard.general
+        let patterns = try? await board.detectedPatterns(for: [\.probableWebURL])
+        guard phase == .active else { return }
+        if board.hasURLs || patterns?.isEmpty == false { hint = "剪贴板发现链接" }
+        else { hint = board.hasStrings ? "可从剪贴板添加配对链接" : "" }
     }
 }
 

@@ -112,7 +112,7 @@ export function observeCommands(ui: ExtensionUIContext) {
       refresh();
       const editor = focused?.();
       if (!editor || editor !== main || !editor.onSubmit || !editor.getText) {
-        throw new RequestError(409, "电脑的 Pi 主输入框不可用，请先关闭电脑上的弹窗");
+        throw new RequestError(409, "无法确认电脑上的 Pi 主编辑器，手机命令未执行；请在桌面 Pi 编辑器中运行此命令");
       }
       // Native built-ins can clear the editor. Only consume an empty draft or this exact mirrored completion.
       const draft = editor.getText();

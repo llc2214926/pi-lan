@@ -5,9 +5,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 REPO="llc2214926/pi-lan"
 REMOTE="https://github.com/$REPO.git"
-VERSION="0.1.5"
+VERSION="0.1.6"
 TAG="v$VERSION"
-BUILD="9"
+BUILD="10"
 ARTIFACT="dist/PiLAN-$VERSION-build$BUILD-unsigned.ipa"
 MODE="${1:-build}"
 
@@ -163,7 +163,7 @@ REMOTE_TAG_COMMIT="${REMOTE_TAG_COMMIT:-$REMOTE_TAG}"
 cp "$ARTIFACT" "$PUBLISH_ARTIFACT"
 gh release create "$TAG" "$PUBLISH_ARTIFACT" --repo "$REPO" --verify-tag \
   --title "Pi LAN $VERSION" \
-  --notes '改善断网及回到前台后的自动重连：对临时网络错误逐步退避重试，重试等待最长 30 秒，不自动重发消息。配对失效、证书或会话身份变化时仍需重新扫码。iOS App 0.1.5（build 9），附件为未签名 IPA，需自行签名安装。'
+  --notes '加入历史消息双向翻页与分支变化检测；限制消息体和会话文本大小，改善问卷回执重试及批量发送反馈。iOS App 0.1.6（build 10），附件为未签名 IPA，需自行签名安装。'
 REMOTE_DIGEST="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.name == "PiLAN-unsigned.ipa") | .digest')"
 [[ "$REMOTE_DIGEST" == "sha256:$SHA" ]] || fail 'Release 附件摘要与本机构建不符。'
 verify_asset PiLAN-unsigned.ipa

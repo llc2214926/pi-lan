@@ -67,14 +67,18 @@ function reply(res: ServerResponse, status: number, data?: unknown) {
   res.end(data === undefined ? undefined : JSON.stringify(data));
 }
 
-async function jsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+const JSON_BODY_MAX_BYTES = 64 * 1024;
+const MESSAGE_BODY_MAX_BYTES = 256 * 1024;
+const MAX_ACCEPTED_INPUTS = 4096;
+
+async function jsonBody(req: IncomingMessage, maxBytes = JSON_BODY_MAX_BYTES): Promise<Record<string, unknown>> {
   if (req.headers["content-type"]?.split(";")[0].trim() !== "application/json") throw new RequestError(415, "需要 JSON");
   const chunks: Buffer[] = [];
   let size = 0;
   // Do not destroy the socket before the client can read the 413 response.
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 65536) { req.resume(); throw new RequestError(413, "消息太长"); }
+    if (size > maxBytes) { req.resume(); throw new RequestError(413, "消息太长"); }
     chunks.push(chunk);
   }
   let body: unknown;
@@ -184,7 +188,7 @@ export async function startBridge(nic: Interface, actions: Actions, accepted: In
       }
       const native = url.pathname === "/v1/input";
       if (req.method === "POST" && (native || url.pathname === "/v1/message")) {
-        const body = await jsonBody(req), { id, text, deliverAs = "steer" } = messageBody(body);
+        const body = await jsonBody(req, MESSAGE_BODY_MAX_BYTES), { id, text, deliverAs = "steer" } = messageBody(body);
         if (closed) return reply(res, 410);
         const { sessionId, commandOnly = false } = body;
         if (native && (typeof sessionId !== "string" || !sessionId || typeof commandOnly !== "boolean")) throw new RequestError(400, "无效的会话或命令请求");
@@ -197,7 +201,8 @@ export async function startBridge(nic: Interface, actions: Actions, accepted: In
         const kind = input?.kind ?? "message";
         const entry = { kind, digest };
         accepted.set(id, entry);
-        if (accepted.size > 256) accepted.delete(accepted.keys().next().value!);
+        // The FIFO retry window is bounded; an older ID can be dispatched again after eviction.
+        if (accepted.size > MAX_ACCEPTED_INPUTS) accepted.delete(accepted.keys().next().value!);
         if (kind === "command") {
           // /new and /reload can revoke the connection themselves. This receipt is not proof of execution.
           waitingForFlush.add(id);

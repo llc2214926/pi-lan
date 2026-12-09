@@ -145,26 +145,31 @@ private final class PinnedServer: NSObject, URLSessionTaskDelegate, @unchecked S
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
-final class LANClient {
+// Mutable request state is protected by lifecycle; the session and pairing are immutable.
+final class LANClient: @unchecked Sendable {
     let pair: Pairing
     private let session: URLSession
     private let lifecycle = NSLock()
-    private var closed = false, inFlight = 0
-    init(_ pair: Pairing) {
+    private var closed = false
+    private var tasks: [UUID: URLSessionDataTask] = [:]
+    private final class TransferCancellation: @unchecked Sendable { var cancelled = false }
+    init(_ pair: Pairing, configuration: URLSessionConfiguration = .ephemeral) {
         self.pair = pair
-        let config = URLSessionConfiguration.ephemeral
+        let config = configuration
         config.allowsCellularAccess = false
         config.urlCache = nil; config.urlCredentialStorage = nil; config.httpShouldSetCookies = false
         config.timeoutIntervalForRequest = 4; config.timeoutIntervalForResource = 7
         session = URLSession(configuration: config, delegate: PinnedServer(pair), delegateQueue: nil)
     }
     func close() {
-        lifecycle.withLock {
-            guard !closed else { return }
+        let active = lifecycle.withLock { () -> [URLSessionDataTask]? in
+            guard !closed else { return nil }
             closed = true
-            if inFlight == 0 { session.invalidateAndCancel() }
-            else { session.getAllTasks { tasks in tasks.forEach { $0.cancel() } } }
+            return Array(tasks.values)
         }
+        guard let active else { return }
+        if active.isEmpty { session.invalidateAndCancel() }
+        else { active.forEach { $0.cancel() } }
     }
     deinit { close() }
 
@@ -186,18 +191,6 @@ final class LANClient {
             }
         }
         if body != nil { outgoing.setValue("application/json", forHTTPHeaderField: "Content-Type") }
-        // data(for:) creates its task asynchronously. Never invalidate the session in that gap.
-        try Task.checkCancellation()
-        try lifecycle.withLock {
-            guard !closed else { throw CancellationError() }
-            inFlight += 1
-        }
-        defer {
-            lifecycle.withLock {
-                inFlight -= 1
-                if closed && inFlight == 0 { session.invalidateAndCancel() }
-            }
-        }
         let (data, response) = try await transfer(outgoing)
         guard let http = response as? HTTPURLResponse else { throw LANFailure("电脑没有返回会话数据。") }
         try checkStatus(http.statusCode, path: path, data: data)
@@ -205,9 +198,41 @@ final class LANClient {
     }
 
     private func transfer(_ outgoing: URLRequest) async throws -> (Data, URLResponse) {
-        do { return try await session.data(for: outgoing) }
+        let id = UUID(), cancellation = TransferCancellation()
+        do {
+            return try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await withCheckedThrowingContinuation { continuation in
+                    lifecycle.withLock {
+                        guard !closed, !cancellation.cancelled, !Task.isCancelled else {
+                            continuation.resume(throwing: CancellationError()); return
+                        }
+                        // Creation, registration, and resume must share close()'s lifecycle lock.
+                        let task = session.dataTask(with: outgoing) { data, response, error in
+                            let invalidate = self.lifecycle.withLock { () -> Bool? in
+                                guard self.tasks.removeValue(forKey: id) != nil else { return nil }
+                                return self.closed && self.tasks.isEmpty
+                            }
+                            guard let invalidate else { return }
+                            if invalidate { self.session.invalidateAndCancel() }
+                            if let error { continuation.resume(throwing: error) }
+                            else if let response { continuation.resume(returning: (data ?? Data(), response)) }
+                            else { continuation.resume(throwing: URLError(.badServerResponse)) }
+                        }
+                        tasks[id] = task
+                        task.resume()
+                    }
+                }
+            } onCancel: {
+                let task = self.lifecycle.withLock {
+                    cancellation.cancelled = true
+                    return self.tasks[id]
+                }
+                task?.cancel()
+            }
+        }
         catch let error as URLError {
-            if lifecycle.withLock({ closed }) { throw CancellationError() }
+            if Task.isCancelled || lifecycle.withLock({ closed }) { throw CancellationError() }
             switch error.code {
             case .cancelled where !Task.isCancelled,
                  .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateNotYetValid,

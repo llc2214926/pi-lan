@@ -1,11 +1,22 @@
 import SwiftUI
+import UIKit
 
 struct SessionView: View {
     let item: PairedSession
     @EnvironmentObject private var store: SessionStore
     @ViewState private var history: Snapshot?
-    @ViewState private var loading = false
+    @ViewState private var historyRequest: HistoryRequest?
+    private enum HistoryDirection: Equatable { case older, newer }
+    private struct HistoryRequest: Equatable {
+        let cursor: String?
+        let direction: HistoryDirection
+        let id = UUID()
+    }
+    @ViewState private var historyNavigation = HistoryPageTrail()
+    private var loading: Bool { historyRequest != nil }
     @ViewState private var notice = ""
+    @ViewState private var catalogNotice = ""
+    @ViewState private var submitRevision = 0
     @ViewState private var dockOpen = false
     @ViewState private var dockError = ""
     @ViewState private var dockAttempt = 0
@@ -24,6 +35,9 @@ struct SessionView: View {
     private var theme: TUITheme { store.theme }
     private var page: Snapshot { history ?? item.snapshot }
     private var draft: Binding<String> { store.draft(for: item.id) }
+    private var visibleNotice: String {
+        [notice, catalogNotice, item.notice].first { !$0.isEmpty } ?? ""
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,15 +61,33 @@ struct SessionView: View {
                         Task { await store.reconnect(item.id) }
                     }.disabled(item.submitting)
                 } else if item.busy { Text("可插话或停止") }
-                else { Text("ETag 1s").foregroundStyle(theme.dim) }
-                if history != nil { Chip("返回最新", theme.accent) { followOutput = true; history = nil; notice = "" } }
+                else { Text("自动同步").foregroundStyle(theme.dim) }
+                if history != nil {
+                    if let cursor = historyNavigation.newerCursor {
+                        Chip(loading ? "正在读取…" : "↓ 较新 40 条", theme.muted) {
+                            historyRequest = HistoryRequest(cursor: cursor, direction: .newer)
+                        }.disabled(loading || !item.online).accessibilityIdentifier("loadNewer")
+                    }
+                    Chip("返回最新", theme.accent) {
+                        historyRequest = nil; historyNavigation.reset(); followOutput = true; history = nil; notice = ""
+                    }.accessibilityIdentifier("returnLatest")
+                }
             }.font(.system(size: 11, design: .monospaced)).foregroundStyle(item.color(theme))
                 .padding(.horizontal, 12).padding(.vertical, 4).background(theme.bgDeep)
-            if !notice.isEmpty || !item.notice.isEmpty {
-                Text(notice.isEmpty ? item.notice : notice).font(.caption).foregroundStyle(theme.muted).padding(.horizontal)
+            if !visibleNotice.isEmpty {
+                Text(visibleNotice).font(.caption).foregroundStyle(theme.muted).padding(.horizontal)
             }
             if history == nil { composer }
         }.sheet(isPresented: $showBroadcast) { BroadcastForm(store: store) }
+            .task(id: historyRequest) {
+                guard let request = historyRequest else { return }
+                await load(request)
+            }
+            .onChange(of: ObjectIdentifier(item.client)) { _, _ in
+                historyRequest = nil; historyNavigation.reset(); history = nil; notice = ""
+            }
+            .onChange(of: phase) { _, phase in if phase != .active { historyRequest = nil } }
+            .onDisappear { historyRequest = nil }
     }
     private var tuiDock: some View {
         Group {
@@ -154,8 +186,8 @@ struct SessionView: View {
                                 HStack {
                                     Rectangle().fill(theme.border).frame(height: 1)
                                     Chip(loading ? "正在读取…" : "↑ 查看更早 40 条消息", theme.muted) {
-                                        Task { await load(cursor) }
-                                    }.disabled(loading)
+                                        historyRequest = HistoryRequest(cursor: cursor, direction: .older)
+                                    }.disabled(loading).accessibilityIdentifier("loadOlder")
                                     Rectangle().fill(theme.border).frame(height: 1)
                                 }
                             }
@@ -232,15 +264,25 @@ struct SessionView: View {
         }.frame(maxHeight: 370).background(theme.surface)
     }
 
-    @MainActor private func load(_ cursor: String) async {
-        guard !loading else { return }; loading = true
-        defer { loading = false }
-
+    @MainActor private func load(_ request: HistoryRequest) async {
+        let client = item.client
+        defer { if historyRequest?.id == request.id { historyRequest = nil } }
         do {
-            let (next, _) = try await item.client.snapshot(before: cursor)
-            guard let next, next.sameSession(as: item.snapshot) else { throw LANFailure("会话已更换，请返回最新消息。") }
+            let (next, _) = try await client.snapshot(before: request.cursor)
+            try Task.checkCancellation()
+            guard historyRequest?.id == request.id,
+                  let current = store.sessions.first(where: { $0.id == item.id && $0.client === client && $0.online }) else { return }
+            guard let next, next.sameSession(as: current.snapshot) else { throw LANFailure("会话已更换，请返回最新消息。") }
+            if request.direction == .older {
+                guard let cursor = request.cursor else { return }
+                historyNavigation.loadedOlder(cursor: cursor)
+            } else { historyNavigation.loadedNewer() }
             history = next; notice = ""
-        } catch { notice = error.localizedDescription }
+        } catch {
+            guard !Task.isCancelled, historyRequest?.id == request.id,
+                  store.sessions.contains(where: { $0.id == item.id && $0.client === client && $0.online }) else { return }
+            notice = error.localizedDescription
+        }
     }
 
     private var composer: some View {
@@ -288,9 +330,15 @@ struct SessionView: View {
                 }.zIndex(1)
         }.padding(.horizontal, 12).padding(.vertical, 8).background(theme.surface)
             .task(id: catalogRequest) {
-                guard catalogRequest.revision != nil else { return }
-                do { try await store.refreshCommands(item) }
-                catch { if !Task.isCancelled { notice = "暂时无法读取命令建议，可重新输入 / 重试。" } }
+                guard catalogRequest.revision != nil else { catalogNotice = ""; return }
+                let requestRevision = submitRevision
+                catalogNotice = ""
+                do { try await store.refreshCommands(item); catalogNotice = "" }
+                catch {
+                    if !Task.isCancelled && requestRevision == submitRevision {
+                        catalogNotice = "暂时无法读取命令建议，可重新输入 / 重试。"
+                    }
+                }
             }
     }
 
@@ -299,7 +347,7 @@ struct SessionView: View {
         let empty = item.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let disabled = item.submitting || (!choosing && (!item.online || empty))
         let button = Button {
-            if choosing { draft.wrappedValue = ""; notice = "" }
+            if choosing { draft.wrappedValue = ""; notice = ""; catalogNotice = "" }
             else { submit(stop: false) }
         } label: {
             Text(choosing ? "取消" : "发送").font(.subheadline.weight(.semibold)).lineLimit(1)
@@ -311,7 +359,10 @@ struct SessionView: View {
             button.keepsDraftFocus()
                 .accessibilityLabel("取消选择模型")
                 .accessibilityIdentifier("cancelModel")
-        } else { button.accessibilityIdentifier("send") }
+        } else {
+            button.accessibilityValue(item.submitting ? (item.online ? "操作提交中，请稍候" : "正在恢复连接，请稍候") : "")
+                .accessibilityIdentifier("send")
+        }
     }
 
     private struct CatalogRequest: Equatable { let client: ObjectIdentifier; let revision: Int? }
@@ -351,7 +402,7 @@ struct SessionView: View {
         if editArgs { draftFocused = true } else { submit(stop: false, picked: cmd.name) }
     }
     private func submit(stop: Bool, picked: String? = nil) {
-        notice = ""; draftFocused = false
+        submitRevision &+= 1; notice = ""; catalogNotice = ""; draftFocused = false
         Task { await store.submit(item.id, stop: stop, picked: picked) }
     }
 }
@@ -372,6 +423,9 @@ private struct QuestionnaireCard: View {
         return attempts.last(where: { $0.status == .accepted }) ?? attempts.last
     }
     private var status: QuestionSubmissionStatus? { submission?.status }
+    private var receiptCapacityReached: Bool {
+        item.unresolvedQuestionAttemptCount(for: questionnaire.id) >= PairedSession.maxUnresolvedQuestionAttempts
+    }
     private var page: Int { min(store.questionPage(for: item.id, questionnaire: questionnaire.id), max(0, questionnaire.questions.count - 1)) }
     private var question: Question? { questionnaire.questions.indices.contains(page) ? questionnaire.questions[page] : nil }
     private var draft: QuestionDraft { store.questionDraft(for: item.id, questionnaire: questionnaire.id, index: page) }
@@ -428,6 +482,10 @@ private struct QuestionnaireCard: View {
                 Text(submission?.rejection ?? receiptMessage(submission?.code)).font(.caption).foregroundStyle(theme.red)
             case nil: EmptyView()
             }
+            if receiptCapacityReached {
+                Text("有多条问卷回执仍待确认。为避免重复提交，请先查询结果或核对电脑上的答复。")
+                    .font(.caption).foregroundStyle(theme.yellow)
+            }
             if let question, canEdit {
                 Text(verbatim: question.question).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
@@ -473,7 +531,7 @@ private struct QuestionnaireCard: View {
                         Button { Task { await store.submitQuestion(questionnaire.id, for: item.id) } } label: {
                             Label(status == .unknown && submission?.receiptChecked == true ? "使用新请求重试" : "提交选择", systemImage: "arrow.up.circle.fill")
                                 .frame(minHeight: 44).padding(.horizontal, 10).foregroundStyle(theme.bg).background(theme.accent)
-                        }.buttonStyle(.plain).disabled(!complete || !item.online || status == .unknown && submission?.receiptChecked != true)
+                        }.buttonStyle(.plain).disabled(!complete || !item.online || receiptCapacityReached || status == .unknown && submission?.canRetry() != true)
                             .accessibilityIdentifier("submitQuestion-\(item.index)")
                     }
                 }.font(.subheadline.weight(.semibold))
@@ -696,22 +754,38 @@ private struct BroadcastForm: View {
             .interactiveDismissDisabled(sending)
     }
     @MainActor private func send() async {
-        guard !sending, !targets.isEmpty else { return }
+        guard !sending, !targets.isEmpty, !Task.isCancelled else { return }
         let selected = targets, message = text
         sending = true
-        var failed: [String] = []
-        for target in selected where attempts[target.id]?.received != true {
-            var input = attempts[target.id] ?? PendingInput(text: message, id: UUID(), mode: target.deliverMode, commandOnly: false)
+        defer { sending = false }
+        let requests = selected.compactMap { target -> (target: PairedSession, input: PendingInput)? in
+            guard attempts[target.id]?.received != true else { return nil }
+            let input = attempts[target.id] ?? PendingInput(text: message, id: UUID(), mode: target.deliverMode, commandOnly: false)
             attempts[target.id] = input
-            do {
-                try await target.client.send(message, id: input.id, to: target.snapshot, deliverAs: input.mode)
-                input.received = true; attempts[target.id] = input
-            } catch { failed.append(target.name) }
+            return (target, input)
+        }
+        var failures: [UUID: String] = [:]
+        await withTaskGroup(of: (UUID, String?).self) { group in
+            for (target, input) in requests {
+                group.addTask {
+                    do {
+                        try Task.checkCancellation()
+                        try await target.client.send(message, id: input.id, to: target.snapshot, deliverAs: input.mode)
+                        return (target.id, nil)
+                    } catch {
+                        return (target.id, Task.isCancelled ? "发送已取消，可能已送达，请先核对对话。" : error.localizedDescription)
+                    }
+                }
+            }
+            for await (id, error) in group {
+                if let error { failures[id] = error }
+                else { attempts[id]?.received = true }
+            }
         }
         let count = selected.filter { attempts[$0.id]?.received == true }.count
+        let failed = selected.compactMap { target in failures[target.id].map { target.name + "：" + $0 } }
         report = "桥接已收到 \(count)/\(selected.count) 份，Pi 执行情况请核对各自对话。"
-        if !failed.isEmpty { report += " 未确认：\(failed.joined(separator: "、"))。原文已保留。" }
-        sending = false
+        if !failed.isEmpty { report += "\n未确认：\n" + failed.joined(separator: "\n") + "\n原文已保留。" }
     }
 }
 
@@ -740,6 +814,11 @@ private extension SessionView {
                 output(line, streaming: streaming, expanded: expanded).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("segment-\(line.id)")
                 .accessibilityValue(expanded ? "已展开" : "已折叠")
+                .contextMenu {
+                    Button("复制文本", systemImage: "doc.on.doc") { UIPasteboard.general.string = line.text }
+                        .accessibilityIdentifier("copy-segment-\(line.id)")
+                }
+                .accessibilityAction(named: Text("复制文本")) { UIPasteboard.general.string = line.text }
         }
     }
     @ViewBuilder func output(_ line: ChatLine, streaming: Bool, expanded: Bool) -> some View {

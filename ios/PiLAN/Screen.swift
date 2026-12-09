@@ -12,7 +12,7 @@ struct TUITheme {
     var borderStrong: Color { Color(hex: dark ? 0x585b7a : 0x8f8d88) }
     var text: Color { Color(hex: dark ? 0xe2e3ea : 0x2a2b30) }
     var muted: Color { Color(hex: dark ? 0x9a9db2 : 0x5f616e) }
-    var dim: Color { Color(hex: dark ? 0x686b82 : 0x8a8c99) }
+    var dim: Color { Color(hex: dark ? 0x9295aa : 0x626470) }
     var accent: Color { Color(hex: dark ? 0xb87ee6 : 0x8e3eb8) }
     var accentDim: Color { accent.opacity(dark ? 0.16 : 0.10) }
     var blue: Color { Color(hex: dark ? 0x7089e8 : 0x3650c4) }
@@ -65,6 +65,9 @@ struct QuestionSubmission {
     var nextReceiptCheck = Date.distantPast
     var checkingReceipt = false
     var unresolved: Bool { status == .pending || status == .unknown }
+    func canRetry(now: Date = Date()) -> Bool {
+        status == .unknown && receiptChecked && code != "expired" && expires > now
+    }
 }
 
 struct PendingInput {
@@ -75,7 +78,17 @@ struct PendingInput {
     var received = false
 }
 
+struct HistoryPageTrail {
+    private(set) var cursor: String?
+    private var newerCursors: [String?] = []
+    var newerCursor: String? { newerCursors.last ?? nil }
+    mutating func loadedOlder(cursor: String) { newerCursors.append(self.cursor); self.cursor = cursor }
+    mutating func loadedNewer() { cursor = newerCursors.removeLast() }
+    mutating func reset() { cursor = nil; newerCursors.removeAll() }
+}
+
 struct PairedSession: Identifiable {
+    static let maxUnresolvedQuestionAttempts = 8
     let id = UUID()
     let index: Int
     var client: LANClient
@@ -121,6 +134,7 @@ struct PairedSession: Identifiable {
     }
     var pending: PendingInput?
     var submitting = false
+    var reconnectRevision = 0
     var notice = ""
     var deliverMode: DeliverMode = .steer
     var dockDetails: DockDetails?
@@ -154,21 +168,49 @@ struct PairedSession: Identifiable {
         let status = QuestionSubmissionStatus(rawValue: receipt.status) ?? .unknown
         guard let index = questionSubmissions[form]?.firstIndex(where: { $0.requestID == receipt.requestId }),
               var attempt = questionSubmissions[form]?[index], attempt.unresolved else { return }
-        if checked && attempt.status == .pending && status == .unknown && receipt.code != "expired" { return }
+        if checked && ((attempt.status == .pending && status == .unknown && receipt.code != "expired") ||
+                      (attempt.status == .unknown && status == .pending)) {
+            attempt.checkingReceipt = false
+            attempt.nextReceiptCheck = Date().addingTimeInterval(10)
+            questionSubmissions[form]?[index] = attempt
+            return
+        }
         attempt.status = status
         attempt.code = receipt.code; attempt.rejection = rejection; attempt.checkingReceipt = false
-        if status == .unknown { attempt.nextReceiptCheck = Date().addingTimeInterval(10) }
+        if attempt.unresolved { attempt.nextReceiptCheck = Date().addingTimeInterval(10) }
         attempt.receiptChecked = checked || attempt.receiptChecked
         questionSubmissions[form]?[index] = attempt
         retainQuestionReceiptsForClosedForm(form)
     }
-    fileprivate mutating func retainQuestionReceiptsForClosedForm(_ form: String) {
+    func unresolvedQuestionAttemptCount(for form: String, now: Date = Date()) -> Int {
+        (questionSubmissions[form] ?? []).filter { $0.unresolved && $0.code != "expired" && $0.expires > now }.count
+    }
+    mutating func appendQuestionSubmission(_ submission: QuestionSubmission, form: String, now: Date = Date()) -> Bool {
+        var attempts = questionSubmissions[form] ?? []
+        guard !attempts.contains(where: { $0.status == .accepted }),
+              unresolvedQuestionAttemptCount(for: form, now: now) < Self.maxUnresolvedQuestionAttempts else { return false }
+        attempts.removeAll { !$0.unresolved || $0.code == "expired" || $0.expires <= now }
+        attempts.append(submission)
+        questionSubmissions[form] = attempts
+        return true
+    }
+    mutating func pruneClosedQuestionReceipts(now: Date = Date()) {
+        for form in Array(questionSubmissions.keys) { retainQuestionReceiptsForClosedForm(form, now: now) }
+    }
+    func questionReceiptsToCheck(now: Date) -> [(form: String, request: String)] {
+        questionSubmissions.flatMap { form, attempts in
+            attempts.filter { $0.unresolved && $0.code != "expired" && !$0.checkingReceipt && $0.nextReceiptCheck <= now }
+                .map { (nextCheck: $0.nextReceiptCheck, expires: $0.expires, form: form, request: $0.requestID) }
+        }.sorted { ($0.nextCheck, $0.expires, $0.request) < ($1.nextCheck, $1.expires, $1.request) }
+            .prefix(2).map { (form: $0.form, request: $0.request) }
+    }
+    fileprivate mutating func retainQuestionReceiptsForClosedForm(_ form: String, now: Date = Date()) {
         guard !visibleQuestionnaires.contains(where: { $0.id == form }) else { return }
         let unresolved = questionSubmissions[form]?.filter {
-            $0.unresolved && $0.code != "expired" && $0.expires > Date()
+            $0.unresolved && $0.code != "expired" && $0.expires > now
         } ?? []
         if unresolved.isEmpty { questionSubmissions.removeValue(forKey: form) }
-        else { questionSubmissions[form] = Array(unresolved.suffix(8)) }
+        else { questionSubmissions[form] = Array(unresolved.suffix(Self.maxUnresolvedQuestionAttempts)) }
     }
     var selectedQuestionnaire: Questionnaire? {
         visibleQuestionnaires.first(where: { $0.id == selectedQuestionnaireID }) ?? visibleQuestionnaires.first
@@ -266,16 +308,29 @@ final class SessionStore: ObservableObject {
     }
 
     func reconnect(_ id: UUID, quiet: Bool = false) async {
-        guard let index = sessions.firstIndex(where: { $0.id == id && !$0.online && !$0.submitting }) else { return }
+        guard !Task.isCancelled, let index = sessions.firstIndex(where: {
+            $0.id == id && !$0.online && !$0.submitting && (!quiet || !$0.manualDisconnect)
+        }) else { return }
         sessions[index].submitting = true
         if !quiet { sessions[index].manualDisconnect = false }
+        var client = sessions[index].client
+        defer {
+            if let index = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) {
+                sessions[index].submitting = false
+                // Wake a foreground task that may have arrived before this cancelled attempt finished.
+                if quiet && Task.isCancelled && !sessions[index].online && !sessions[index].manualDisconnect {
+                    sessions[index].reconnectRevision &+= 1
+                }
+            }
+        }
         // shortcut: retries the saved endpoint and credentials; add discovery to survive IP or service rotation.
         var retrySeconds: Int64 = 1
         while true {
-            guard let index = sessions.firstIndex(where: { $0.id == id && !$0.online && $0.submitting }) else { return }
-            let previousClient = sessions[index].client
-            let client = LANClient(previousClient.pair)
-            previousClient.close(); sessions[index].client = client
+            guard !Task.isCancelled, let index = sessions.firstIndex(where: {
+                $0.id == id && $0.client === client && !$0.online && $0.submitting
+            }) else { return }
+            let nextClient = LANClient(client.pair)
+            client.close(); client = nextClient; sessions[index].client = client
             do {
                 let (value, tag) = try await client.snapshot(tag: sessions[index].etag)
                 try Task.checkCancellation()
@@ -300,23 +355,10 @@ final class SessionStore: ObservableObject {
                 client.close()
                 guard let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client && $0.submitting }) else { return }
                 sessions[currentIndex].disconnectReason = error.localizedDescription
-                guard !Task.isCancelled, (error as? LANFailure)?.retryable == true else {
-                    sessions[currentIndex].submitting = false
-                    return
-                }
+                guard !Task.isCancelled, (error as? LANFailure)?.retryable == true else { return }
                 do { try await Task.sleep(for: .seconds(retrySeconds)) }
-                catch {
-                    if let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client }) {
-                        sessions[currentIndex].submitting = false
-                    }
-                    return
-                }
-                guard !Task.isCancelled else {
-                    if let currentIndex = sessions.firstIndex(where: { $0.id == id && $0.client === client }) {
-                        sessions[currentIndex].submitting = false
-                    }
-                    return
-                }
+                catch { return }
+                guard !Task.isCancelled else { return }
                 // Suspension, re-pairing or another retry may have replaced this attempt while it slept.
                 guard sessions.contains(where: { $0.id == id && $0.client === client && !$0.online && $0.submitting }) else { return }
                 retrySeconds = min(retrySeconds * 2, 30)
@@ -349,6 +391,10 @@ final class SessionStore: ObservableObject {
     }
 
     func clearOffline() { for id in offlineSessions.map(\.id) { delete(id) } }
+    func setAlias(_ alias: String, for id: UUID) {
+        guard let index = sessions.firstIndex(where: { $0.id == id }) else { return }
+        sessions[index].alias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     func markRead(_ ids: [UUID]) {
         for index in sessions.indices where sessions[index].unread && ids.contains(sessions[index].id) { sessions[index].unread = false }
     }
@@ -399,14 +445,13 @@ final class SessionStore: ObservableObject {
         sessions[session].questionPages[questionnaire] = page
     }
     func refreshQuestionReceipts(for id: UUID) async {
-        guard let item = sessions.first(where: { $0.id == id && $0.online }),
-              Date() >= nextReceiptSweep[id, default: .distantPast] else { return }
-        nextReceiptSweep[id] = Date().addingTimeInterval(10)
-        let ids = item.questionSubmissions.flatMap { form, attempts in
-            attempts.filter { $0.unresolved && $0.code != "expired" && $0.expires > Date() }
-                .map { (expires: $0.expires, form: form, request: $0.requestID) }
-        }
-        for entry in ids.sorted(by: { $0.expires < $1.expires }).prefix(2) {
+        let now = Date()
+        guard !Task.isCancelled, let index = sessions.firstIndex(where: { $0.id == id && $0.online }),
+              now >= nextReceiptSweep[id, default: .distantPast] else { return }
+        nextReceiptSweep[id] = now.addingTimeInterval(10)
+        sessions[index].pruneClosedQuestionReceipts(now: now)
+        let item = sessions[index]
+        for entry in item.questionReceiptsToCheck(now: now) {
             guard !Task.isCancelled, sessions.contains(where: { $0.id == id && $0.client === item.client && $0.online }) else { return }
             await refreshQuestionReceipt(for: id, questionnaire: entry.form, requestID: entry.request)
         }
@@ -447,7 +492,7 @@ final class SessionStore: ObservableObject {
         let prior = sessions[index].questionSubmissions[questionnaireID] ?? []
         guard !prior.contains(where: { $0.status == .accepted }),
               prior.last?.status != .pending,
-              prior.last?.status != .unknown || prior.last?.receiptChecked == true && prior.last?.code != "expired" else { return }
+              prior.last?.status != .unknown || prior.last?.canRetry() == true else { return }
         let item = sessions[index], client = item.client, sessionID = item.snapshot.id
         var answers: [QuestionAnswerEntry] = [], summaries: [String] = []
         for (questionIndex, question) in questionnaire.questions.enumerated() {
@@ -460,10 +505,8 @@ final class SessionStore: ObservableObject {
             summaries.append(([labels.joined(separator: "、"), text].filter { !$0.isEmpty }).joined(separator: "；"))
         }
         let requestID = UUID().uuidString.lowercased()
-        var attempts = prior
-        attempts.append(QuestionSubmission(requestID: requestID, status: .pending,
-                                           summary: summaries.joined(separator: " / "), code: nil))
-        sessions[index].questionSubmissions[questionnaireID] = Array(attempts.suffix(8))
+        guard sessions[index].appendQuestionSubmission(QuestionSubmission(requestID: requestID, status: .pending,
+                summary: summaries.joined(separator: " / "), code: nil), form: questionnaireID) else { return }
         do {
             let receipt = try await client.answerQuestion(questionnaire, requestID: requestID, answers: answers, sessionID: sessionID)
             guard receipt.requestId == requestID else { throw LANFailure("问卷回执编号不符。") }
@@ -546,6 +589,7 @@ final class SessionStore: ObservableObject {
     }
 
     func poll(_ item: PairedSession) async {
+        // refreshQuestionReceipts 内部自带 10 秒节流（nextReceiptSweep），无需额外循环。
         let receipts = Task { await refreshQuestionReceipts(for: item.id) }
         defer { receipts.cancel() }
         var tag = item.etag, previous = item.snapshot

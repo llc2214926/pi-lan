@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import { homedir, hostname } from "node:os";
 import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { clipText } from "./text.ts";
+import { boundedText, clipText, visibleText } from "./text.ts";
 import { VERSION, type ExtensionAPI, type ExtensionContext, type MessageEndEvent } from "@earendil-works/pi-coding-agent";
 import { interfaces, RequestError, startBridge, type InputHistory, type Line, type ModelItem, type Snapshot as BridgeSnapshot } from "./bridge.ts";
 import { observeCommands, prepareInput } from "./commands.ts";
@@ -10,56 +10,48 @@ import { observeDock } from "./dock.ts";
 import { showPairing } from "./pairing.ts";
 import { QuestionRegistry, questionEvents, verifiedQuestionTool } from "./questions.ts";
 import { InputQueueMirror } from "./input-queue.ts";
+import { HistoryPaginator } from "./pagination.ts";
 
 type Message = MessageEndEvent["message"];
-type Block = { type: string; text?: string };
-
-function visibleText(content: string | readonly Block[]) {
-  if (typeof content === "string") return content;
-  // Tool calls already have running/result rows; they are not assistant text.
-  return content.map(b => {
-    if (b.type === "text") return b.text;
-    return b.type === "image" ? "[图片]" : "";
-  }).filter(Boolean).join("\n");
-}
+type SessionEntry = ReturnType<ExtensionContext["sessionManager"]["getBranch"]>[number];
+const MAX_LINE_TEXT = 16000, MAX_QUEUED_MATCH = MAX_LINE_TEXT + 1;
 function line(id: string, role: string, text: string, extra?: Partial<Line>): Line | null {
   if (!text) return null;
-  return { id, role, text: clipText(text, 16000) + (text.length > 16000 ? "\n…（过长，请在电脑查看全文）" : ""), ...extra };
+  return { id, role, text: clipText(text, MAX_LINE_TEXT) + (text.length > MAX_LINE_TEXT ? "\n…（过长，请在电脑查看全文）" : ""), ...extra };
 }
-function messageLine(id: string, m: Message): Line | null {
+export function messageLine(id: string, m: Message): Line | null {
   switch (m.role) {
-    case "user": return line(id, "user", visibleText(m.content), { time: m.timestamp });
+    case "user": return line(id, "user", visibleText(m.content, MAX_LINE_TEXT + 1), { time: m.timestamp });
     case "assistant": {
       const failed = m.stopReason === "error";
-      let text = visibleText(m.content);
+      let text = visibleText(m.content, MAX_LINE_TEXT + 1);
       if (!text.trim()) {
-        if (!failed && m.stopReason !== "aborted") return null;
-        text = failed ? "[模型出错]" : "[已停止]";
+        const content: string | readonly { type: string; text?: string }[] = m.content;
+        const hasVisible = typeof content === "string" ? /\S/u.test(content) : content.some(block =>
+          block.type === "image" || (block.type === "text" && /\S/u.test(block.text ?? "")));
+        if (hasVisible) text = "[消息过长，请在电脑查看全文]";
+        else {
+          if (!failed && m.stopReason !== "aborted") return null;
+          text = failed ? "[模型出错]" : "[已停止]";
+        }
       }
       return line(id, "assistant", text,
         { time: m.timestamp, state: failed ? "error" : undefined });
     }
-    case "toolResult": return line(id, "tool", `${m.toolName} · ${m.isError ? "失败" : "完成"}\n${visibleText(m.content)}`,
+    case "toolResult": return line(id, "tool", boundedText([`${m.toolName} · ${m.isError ? "失败" : "完成"}\n`, visibleText(m.content, MAX_LINE_TEXT + 1)], MAX_LINE_TEXT + 1),
+      // +1: line() 截到 MAX_LINE_TEXT 并靠多出的那 1 位触发“过长”后缀。
       { tool: m.toolName, state: m.isError ? "error" : "done" });
-    case "bashExecution": return line(id, "tool", `$ ${m.command}\n${m.output}`, { tool: "bash", state: m.cancelled ? "stopped" : m.exitCode === 0 ? "done" : "error" });
-    case "custom": return m.display ? line(id, "notice", visibleText(m.content)) : null;
+    case "bashExecution": return line(id, "tool", boundedText(["$ ", m.command, "\n", m.output], MAX_LINE_TEXT + 1), { tool: "bash", state: m.cancelled ? "stopped" : m.exitCode === 0 ? "done" : "error" });
+    case "custom": return m.display ? line(id, "notice", visibleText(m.content, MAX_LINE_TEXT + 1)) : null;
     default: return null;
   }
 }
-function page(ctx: ExtensionContext, before: string | null) {
-  const entries = ctx.sessionManager.getBranch();
-  let i = before === null ? entries.length : entries.findIndex(e => e.id === before);
-  if (i < 0) throw new RequestError(409, "会话分支已变化，请返回最新消息");
-  const rows: Line[] = [];
-  const floor = Math.max(0, i - 1000);
-  while (i > floor && rows.length < 40) {
-    const e = entries[--i];
-    let row: Line | null = null;
-    if (e.type === "message") row = messageLine(e.id, e.message);
-    else if (e.type === "custom_message" && e.display) row = line(e.id, "notice", visibleText(e.content));
-    if (row) rows.push(row);
-  }
-  return { messages: rows.reverse(), before: i > 0 ? entries[i].id : null };
+function page(ctx: ExtensionContext, before: string | null, pager: HistoryPaginator<SessionEntry>) {
+  return pager.page(ctx.sessionManager, ctx.sessionManager.getSessionId(), before, e => {
+    if (e.type === "message") return messageLine(e.id, e.message);
+    if (e.type === "custom_message" && e.display) return line(e.id, "notice", visibleText(e.content, MAX_LINE_TEXT + 1));
+    return null;
+  }, () => new RequestError(409, "会话分支已变化，请返回最新消息"));
 }
 
 // Never serialize Pi's model objects: they can include provider URLs and private headers.
@@ -93,6 +85,7 @@ export default function (pi: ExtensionAPI) {
   if (!version || version[0] !== VERSION || (version[1] === "1" && Number(version[2]) < 8)) {
     throw new Error("pi-lan requires Pi >=1.8.0 (stable)");
   }
+  const pager = new HistoryPaginator<SessionEntry>();
   let share: Awaited<ReturnType<typeof startBridge>> | undefined;
   const instanceId = randomUUID(), accepted: InputHistory = new Map();
   const queue = new InputQueueMirror();
@@ -107,6 +100,7 @@ export default function (pi: ExtensionAPI) {
   let revision = 0, generation = 0, paired = false;
   let dialog: AbortController | undefined;
   pi.on("session_start", (_e, ctx) => {
+    pager.reset();
     queue.sync(false);
     commands?.dispose();
     commands = ctx.mode === "tui" ? observeCommands(ctx.ui) : undefined;
@@ -117,7 +111,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("message_update", e => { live = e.message; revision++; });
   pi.on("message_end", e => {
     if (e.message.role === "user" && "content" in e.message) {
-      const text = visibleText(e.message.content);
+      const text = visibleText(e.message.content, MAX_QUEUED_MATCH);
       setImmediate(() => queue.consume(text));
     } else if (e.message.role === "assistant") { live = undefined; revision++; }
   });
@@ -133,6 +127,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_end", () => { live = undefined; activeTools.clear(); revision++; });
 
   function close() {
+    pager.reset();
     generation++;
     share?.close(); share = undefined; paired = false;
     dialog?.abort(); dialog = undefined;
@@ -224,7 +219,7 @@ export default function (pi: ExtensionAPI) {
                 nativeInput: before === null || undefined,
                 modelPicker: before === null ? { current: ctx.model && modelItem(ctx.model) } : undefined,
                 model: [ctx.model?.id, ctx.thinkingLevel].filter(Boolean).join(" · "), tokens: usage?.tokens ?? undefined, percent: usage?.percent ?? undefined,
-                ...page(ctx, before), ...(before === null ? stream() : { id: ctx.sessionManager.getSessionId(), instanceId, live: null, activeTools: [] }) };
+                ...page(ctx, before, pager), ...(before === null ? stream() : { id: ctx.sessionManager.getSessionId(), instanceId, live: null, activeTools: [] }) };
               if (before === null) snapshot.queuedInputs = queueSnapshot();
               return snapshot;
             },
